@@ -4982,21 +4982,115 @@ sub status_win_proc_snapshot
 	# before PowerShell sees it (the same as the listener check in this file).
 	# Win32_Process gives the parent of each process, which the per-server figures need.
 	# KernelModeTime and UserModeTime are in units of 100 ns; dividing by 10000000 gives seconds.
-	my $ps = q{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f \$_.ProcessId, \$_.ParentProcessId, \$_.Name, ((\$_.KernelModeTime + \$_.UserModeTime) / 10000000), \$_.WorkingSetSize }" 2>/dev/null};
-	my (%cpu, %ws, %name, %parent);
+	# The sixth field is the creation time in 100 ns ticks. With the PID it names one process for good,
+	# because Windows reuses PIDs. It is empty when Windows reports no creation time.
+	my $ps = q{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}' -f \$_.ProcessId, \$_.ParentProcessId, \$_.Name, ((\$_.KernelModeTime + \$_.UserModeTime) / 10000000), \$_.WorkingSetSize, \$(if (\$_.CreationDate) { \$_.CreationDate.ToUniversalTime().Ticks } else { '' }) }" 2>/dev/null};
 	my $out = `$ps`;
+	return status_win_parse_processes($out);
+}
+
+# Text lines "pid|parent|name|cpu_seconds|working_set|start_ticks" -> (\%cpu, \%ws, \%name, \%parent, \%born).
+# A process without a start time is left out of %born, so it never counts as a known identity.
+sub status_win_parse_processes
+{
+	my ($out) = @_;
+	my (%cpu, %ws, %name, %parent, %born);
 	foreach my $line (split(/\r?\n/, defined $out ? $out : ''))
 	{
-		my @f = split(/\|/, $line, 5);
+		my @f = split(/\|/, $line, 6);
 		# PID 0 is the System Idle Process: its "CPU time" is idle time, not work.
-		next unless (@f == 5 && $f[0] =~ /^\d+$/ && $f[0] > 0);
+		next unless (@f >= 5 && $f[0] =~ /^\d+$/ && $f[0] > 0);
 		$parent{$f[0]} = $f[1] + 0;
 		$name{$f[0]}   = $f[2];
 		$name{$f[0]}   =~ s/\.exe$//i;
 		$cpu{$f[0]}    = $f[3] + 0;
 		$ws{$f[0]}     = $f[4] + 0;
+		$born{$f[0]}   = $f[5] if (defined $f[5] && $f[5] =~ /^\d+$/);
 	}
-	return (\%cpu, \%ws, \%name, \%parent);
+	return (\%cpu, \%ws, \%name, \%parent, \%born);
+}
+
+# CPU time of every thread of the given processes: pid => { tid => 100 ns ticks }.
+# Source: Win32_PerfRawData_PerfProc_Thread, whose PercentProcessorTime is a running total in 100 ns units.
+# Only the given PIDs are asked for, because the class lists every thread on the machine.
+sub status_win_thread_snapshot
+{
+	my (@pids) = grep { /^\d+$/ } @_;
+	return {} unless @pids;
+	my $filter = join(' OR ', map { "IDProcess=$_" } @pids);
+	my $ps = qq{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter '$filter' | ForEach-Object { '{0}|{1}|{2}' -f \\\$_.IDProcess, \\\$_.IDThread, \\\$_.PercentProcessorTime }" 2>/dev/null};
+	return status_win_parse_threads(scalar `$ps`);
+}
+
+# Text lines "pid|tid|ticks" -> { pid => { tid => ticks } }.
+sub status_win_parse_threads
+{
+	my ($out) = @_;
+	my %ticks;
+	foreach my $line (split(/\r?\n/, defined $out ? $out : ''))
+	{
+		next unless ($line =~ /^(\d+)\|(\d+)\|(\d+)\s*$/);
+		$ticks{$1}{$2} = $3 + 0;
+	}
+	return \%ticks;
+}
+
+# The busiest thread of a server over the window, in cores (1.000 = one core fully busy); undef when
+# unknown. The set of threads must be the same at both ends: a thread that started or ended in the
+# window would make the figure wrong. Same rule as the Linux agent. $core_ticks is the number of
+# 100 ns ticks one core gives in the window.
+sub status_main_thread_cores
+{
+	my ($pids, $threads1, $threads2, $core_ticks) = @_;
+	return undef unless ($core_ticks > 0);
+	my $busiest;
+	foreach my $pid (@$pids)
+	{
+		my $after = $threads2->{$pid} || {};
+		return undef unless keys(%$after) && join(",", sort keys %$after) eq join(",", sort keys %{ $threads1->{$pid} || {} });
+		foreach my $tid (keys %$after)
+		{
+			my $d = $after->{$tid} - $threads1->{$pid}{$tid};
+			return undef if $d < 0;
+			$busiest = $d if !defined $busiest || $d > $busiest;
+		}
+	}
+	return @$pids ? undef : 0 unless defined $busiest;
+	my $cores = $busiest / $core_ticks;
+	return $cores > 1 ? 1 : $cores;
+}
+
+sub pid_union
+{
+	my %seen;
+	return sort { $a <=> $b } grep { defined $_ && !$seen{$_}++ } @_;
+}
+
+# Raw usage of one server over the window: elapsed and cpu_seconds. A process is identified by PID plus
+# its start time. A changed process tree, a missing start time, a reused PID or a counter that went
+# backwards leaves the metric out (unknown). Windows process I/O counters include pipe and network
+# traffic, so no I/O is reported here; the panel bounds storage with the volume figures instead.
+sub process_window
+{
+	my ($first, $last, $first_detail, $last_detail, $elapsed) = @_;
+	my @before = pid_union(@$first);
+	my @after = pid_union(@$last);
+	return {} unless @before && "@before" eq "@after" && $elapsed > 0;
+	foreach my $pid (@after)
+	{
+		return {} unless defined $first_detail->{$pid}{born} && defined $last_detail->{$pid}{born}
+			&& $first_detail->{$pid}{born} eq $last_detail->{$pid}{born};
+	}
+	my %out = (elapsed => $elapsed);
+	my $sum = 0;
+	foreach my $pid (@after)
+	{
+		my ($old, $new) = ($first_detail->{$pid}{cpu_seconds}, $last_detail->{$pid}{cpu_seconds});
+		if (!defined $old || !defined $new || $new < $old) { undef $sum; last; }
+		$sum += $new - $old;
+	}
+	$out{cpu_seconds} = $sum if defined $sum;
+	return \%out;
 }
 
 sub status_top_five
@@ -5022,6 +5116,100 @@ sub status_read_netstat_bytes
 	return ($1, $2);
 }
 
+# One reading of the game drive: its volume serial number and the cumulative disk counters.
+# Counters come from Win32_PerfRawData_PerfDisk_LogicalDisk, which are running totals:
+#   bytes read, bytes written, reads, writes, average-time ticks, transfers behind that average, ticks per second.
+# Text line: "serial|read_bytes|write_bytes|read_ops|write_ops|lat_ticks|lat_transfers|ticks_per_second".
+# Empty when Windows cannot give the counters (some hosts have broken performance counters).
+sub status_win_volume_snapshot
+{
+	my ($drive) = @_;
+	return {} unless (defined $drive && $drive =~ /^[A-Za-z]:$/);
+	my $ps = qq{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "\\\$l = Get-CimInstance Win32_LogicalDisk -Filter 'DeviceID=\\"$drive\\"'; \\\$p = Get-CimInstance Win32_PerfRawData_PerfDisk_LogicalDisk -Filter 'Name=\\"$drive\\"'; if (\\\$l -and \\\$p) { '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f \\\$l.VolumeSerialNumber, \\\$p.DiskReadBytesPersec, \\\$p.DiskWriteBytesPersec, \\\$p.DiskReadsPersec, \\\$p.DiskWritesPersec, \\\$p.AvgDisksecPerTransfer, \\\$p.AvgDisksecPerTransfer_Base, \\\$p.Frequency_PerfTime }" 2>/dev/null};
+	return status_win_parse_volume(scalar `$ps`);
+}
+
+# Text of status_win_volume_snapshot -> { serial, read_bytes, write_bytes, read_ops, write_ops, lat_ticks, lat_transfers, freq }.
+# Anything that is not exactly eight fields with a plain serial and plain numbers gives an empty hash.
+sub status_win_parse_volume
+{
+	my ($out) = @_;
+	return {} unless defined $out;
+	my ($line) = grep { /\S/ } split(/\r?\n/, $out);
+	return {} unless defined $line;
+	my @f = split(/\|/, $line, -1);
+	return {} unless (@f == 8 && $f[0] =~ /^[0-9A-Fa-f]{1,16}$/);
+	foreach my $n (@f[1 .. 7]) { return {} unless $n =~ /^\d+$/; }
+	my %v;
+	@v{qw(serial read_bytes write_bytes read_ops write_ops lat_ticks lat_transfers freq)} = (uc $f[0], map { $_ + 0 } @f[1 .. 7]);
+	return \%v;
+}
+
+# Rates over a window from two volume snapshots. A key is left out when it cannot be trusted:
+# the drive changed, a counter went backwards (reset or wrapped), or there was no time.
+sub status_win_volume_rates
+{
+	my ($a, $b, $elapsed) = @_;
+	return {} unless ($elapsed > 0 && ref $a eq 'HASH' && ref $b eq 'HASH' && $a->{serial} && defined $b->{serial}
+		&& $a->{serial} eq $b->{serial} && $a->{freq} && $a->{freq} == $b->{freq});
+	my %d;
+	foreach my $k (qw(read_bytes write_bytes read_ops write_ops lat_ticks lat_transfers))
+	{
+		return {} unless defined $a->{$k} && defined $b->{$k} && $b->{$k} >= $a->{$k};
+		$d{$k} = $b->{$k} - $a->{$k};
+	}
+	my %rate = (read_bps => $d{read_bytes} / $elapsed, write_bps => $d{write_bytes} / $elapsed,
+		iops => ($d{read_ops} + $d{write_ops}) / $elapsed);
+	$rate{latency_ms} = 1000 * ($d{lat_ticks} / $a->{freq}) / $d{lat_transfers} if $d{lat_transfers} > 0;
+	return \%rate;
+}
+
+# The machine-level report the panel places servers with ("resource_host" in status_sample).
+# Windows has no cgroup, so what the agent can truthfully report is what this Windows (physical or
+# virtual machine) sees. Whatever a guest cannot see is stated in "limits", and is part of the host
+# fingerprint, so a change invalidates the calibration. Returns undef whenever a figure the panel
+# depends on is not known, and the panel then keeps the host closed. Nothing is guessed or set to 0.
+# Arguments: inventory (InventoryWin), drive, game_root, os_cpus, cpu totals before and after, volume rates and serial.
+sub status_win_host
+{
+	my (%a) = @_;
+	my $inv = $a{inventory};
+	return undef unless (ref $inv eq 'HASH' && ref $inv->{cpu} eq 'HASH' && ref $inv->{memory} eq 'HASH' && ($inv->{platform} || '') eq 'windows');
+	my $logical = $inv->{cpu}{logical_cpus_allowed};
+	my $vol = (ref $inv->{storage} eq 'HASH' && ref $inv->{storage}{game_volume} eq 'HASH') ? $inv->{storage}{game_volume} : {};
+	my $rates = $a{rates} || {};
+	return undef unless (defined $logical && $logical > 0 && defined $inv->{cpu}{model} && defined $inv->{kernel}
+		&& defined $inv->{cpu}{hypervisor_flag} && defined $a{serial} && $a{serial} ne '' && defined $a{game_root}
+		&& defined $a{drive} && defined $vol->{mount} && uc($vol->{mount}) eq uc($a{drive})
+		&& defined $vol->{total_bytes} && defined $vol->{available_bytes} && defined $inv->{memory}{total_mib});
+
+	my %host = (version => 2, platform => 'windows', game_root => $a{game_root}, inventory => $inv,
+		volume => uc($a{drive}) . '-' . $a{serial}, disk_total => $vol->{total_bytes} + 0, disk_available => $vol->{available_bytes} + 0,
+		mem_total => $inv->{memory}{total_mib} * 1048576);
+	$host{mem_available} = $inv->{memory}{available_mib} * 1048576 if defined $inv->{memory}{available_mib};
+	$host{$_} = $rates->{$_} foreach grep { defined $rates->{$_} } qw(read_bps write_bps iops latency_ms);
+
+	# Busy CPUs from /proc/stat, only if Cygwin sees the same number of CPUs as Windows does.
+	my ($total1, $idle1, $total2, $idle2) = @a{qw(total1 idle1 total2 idle2)};
+	if (defined $total1 && defined $total2 && defined $idle1 && defined $idle2 && $a{os_cpus} && $a{os_cpus} == $logical
+		&& $total2 > $total1 && $idle2 >= $idle1)
+	{
+		$host{busy_cpus} = $logical * (1 - ($idle2 - $idle1) / ($total2 - $total1));
+	}
+
+	# Known limits. The agent applies none; the hypervisor's own limits cannot be seen from inside.
+	$host{limits} = {
+		source => 'windows_visible_capacity',
+		virtualization => $inv->{cpu}{hypervisor_flag} ? 'hypervisor_present' : 'none',
+		logical_cpus => $logical + 0,
+		agent_applied_caps => 'none',
+		host_side_cpu_memory_limits => $inv->{cpu}{hypervisor_flag} ? 'not_visible_from_guest' : 'none',
+		cpu_steal => 'not_reported',
+		process_io => 'not_reported',
+	};
+	return \%host;
+}
+
 sub status_sample
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
@@ -5034,18 +5222,33 @@ sub status_sample
 
 	require Time::HiRes;
 	my ($total1, $idle1, $cores) = status_read_cpu_totals();
+	my ($game_drive) = (GAME_HOMES_WIN =~ /^([A-Za-z]:)/);
+	# The drive counters are timed on their own, because this PowerShell call takes a moment too.
+	my $va0 = Time::HiRes::time();
+	my $volume_a = status_win_volume_snapshot($game_drive);
+	my $va1 = Time::HiRes::time();
 
 	# Two process snapshots one second apart. Each is timed from before to after the call, and the
 	# midpoint stands for the moment it was read, so the Get-Process run time does not skew the window.
 	my $t0 = Time::HiRes::time();
-	my ($cpu_a, $ws_a, $name_a, $parent_a) = status_win_proc_snapshot();
+	my ($cpu_a, $ws_a, $name_a, $parent_a, $born_a) = status_win_proc_snapshot();
+	# The busiest-thread figure needs the thread times of the game processes at both ends of the window.
+	# The processes of a server are looked up first, then only their threads are read.
+	my $running_a = status_running_homes($ws_a, $parent_a);
+	my @game_pids = map { @{ $_->{pids} } } values %$running_a;
+	my $threads_a = status_win_thread_snapshot(@game_pids);
 	my $t1 = Time::HiRes::time();
 	Time::HiRes::usleep(1000000);
 	my $t2 = Time::HiRes::time();
-	my ($cpu_b, $ws_b, $name_b, $parent_b) = status_win_proc_snapshot();
+	my ($cpu_b, $ws_b, $name_b, $parent_b, $born_b) = status_win_proc_snapshot();
+	my $running_b = status_running_homes($ws_b, $parent_b);
+	my $threads_b = status_win_thread_snapshot(@game_pids);
 	my $t3 = Time::HiRes::time();
 	my $elapsed = (($t2 + $t3) / 2) - (($t0 + $t1) / 2);
 	my ($total2, $idle2) = status_read_cpu_totals();
+	my $vb0 = Time::HiRes::time();
+	my $volume_b = status_win_volume_snapshot($game_drive);
+	my $vb1 = Time::HiRes::time();
 
 	my $machine_seconds = $elapsed * ($cores || 1);
 	my %cpu_delta;
@@ -5061,7 +5264,12 @@ sub status_sample
 	my $cpu_scale = $machine_seconds > 0 ? 100 / $machine_seconds : 0;
 	my @top_cpu = status_top_five(\%cpu_delta, $name_b, $cpu_scale);
 	my @top_ram = status_top_five($ws_b, $name_b, 0);
-	my @homes = status_home_lines(\%cpu_delta, $cpu_scale, $ws_b, $parent_b);
+	# 100 ns ticks one core gives in the window.
+	my $core_ticks = $elapsed * 10000000;
+	my %detail_a = status_win_cpu_detail($cpu_a, $born_a);
+	my %detail_b = status_win_cpu_detail($cpu_b, $born_b);
+	my @homes = status_home_lines($running_b, $running_a, \%cpu_delta, $cpu_scale, $ws_b,
+		$threads_a, $threads_b, $core_ticks, \%detail_a, \%detail_b, $elapsed);
 
 	my $uptime = 0;
 	if (open(my $fh, '<', '/proc/uptime')) { my $l = <$fh>; close($fh); $uptime = (defined $l && $l =~ /^(\d+)/) ? $1 : 0; }
@@ -5097,7 +5305,16 @@ sub status_sample
 		close($df);
 	}
 
+	# Inventory is read last so its free memory and free disk space are current. Any failure leaves
+	# the host report out, which keeps this machine closed for placement.
+	my $inventory = eval { collect_windows_inventory(game_path => GAME_HOMES_WIN, run_ps => \&GameManagerWin::run_ps) };
+	my $volume_rates = status_win_volume_rates($volume_a, $volume_b, (($vb0 + $vb1) / 2) - (($va0 + $va1) / 2));
+	my $host = defined $game_drive ? status_win_host(inventory => $inventory, drive => $game_drive, game_root => GAME_HOMES_WIN,
+		serial => $volume_b->{serial}, rates => $volume_rates, os_cpus => $cores,
+		total1 => $total1, idle1 => $idle1, total2 => $total2, idle2 => $idle2) : undef;
+
 	my $out = "1;\n";
+	$out .= "resource_host=" . encode_json($host) . "\n" if $host;
 	$out .= "cores=$cores\n";
 	$out .= "uptime=$uptime\n";
 	$out .= "load1=\n";
@@ -5115,30 +5332,73 @@ sub status_sample
 	return $out;
 }
 
-# One line per game server with a status file:
-#   home.<id>=<state>|<cpu percent of the machine>|<RAM bytes>|<disk bytes>|<when the disk was measured>
-# CPU and RAM add up the game process and the bot (BEC) with all their child processes.
-sub status_home_lines
+# Every game server that has a status file: home id => { dir, state, pids }.
+# pids are the game process and the bot (BEC) with all their children; empty when the server is stopped.
+sub status_running_homes
 {
-	my ($cpu_delta, $cpu_scale, $ws, $parent) = @_;
-	my @lines;
-	opendir(my $dh, GAME_HOMES_WIN) or return @lines;
+	my ($ws, $parent) = @_;
+	my %running;
+	opendir(my $dh, GAME_HOMES_WIN) or return \%running;
 	my @ids = sort { $a <=> $b } grep { /^\d+$/ && -e GAME_HOMES_WIN . "\\$_\\status" } readdir($dh);
 	closedir($dh);
 	foreach my $id (@ids)
 	{
 		my $state = gm()->read_state($id);
 		my $bot = gm()->read_state("$id-bot");
-		my @pids = (status_pid_tree($state->{pid}, $ws, $parent), status_pid_tree($bot->{pid}, $ws, $parent));
+		$running{$id} = {
+			dir   => Cygwin::win_to_posix_path(GAME_HOMES_WIN . "\\$id"),
+			state => $state->{state},
+			pids  => [ pid_union(status_pid_tree($state->{pid}, $ws, $parent), status_pid_tree($bot->{pid}, $ws, $parent)) ],
+		};
+	}
+	return \%running;
+}
+
+# Per-process readings for process_window: pid => { born (start ticks), cpu_seconds }.
+# A process with no start time has no entry, so process_window treats it as unknown.
+sub status_win_cpu_detail
+{
+	my ($cpu, $born) = @_;
+	my %detail;
+	foreach my $pid (keys %$born)
+	{
+		next unless exists $cpu->{$pid};
+		$detail{$pid} = { born => $born->{$pid}, cpu_seconds => $cpu->{$pid} };
+	}
+	return %detail;
+}
+
+# Two lines per game server with a status file, the same as the Linux agent:
+#   home.<id>=<state>|<cpu percent of the machine>|<RAM bytes>|<disk bytes>|<when the disk was measured>|<main thread cores>
+#   usage.<id>=<json>   raw telemetry for the same window, never percentages (see PANEL_INTEGRATION.md)
+# CPU and RAM add up the game process and the bot (BEC) with all their child processes.
+# Nothing is invented: a figure that could not be read for the whole window is left out.
+sub status_home_lines
+{
+	my ($running, $first_running, $cpu_delta, $cpu_scale, $ws, $threads1, $threads2, $core_ticks, $first_detail, $last_detail, $elapsed) = @_;
+	my @lines;
+	foreach my $id (sort { $a <=> $b } keys %$running)
+	{
+		my $home = $running->{$id};
 		my ($cpu, $ram) = (0, 0);
-		foreach my $pid (@pids)
+		foreach my $pid (@{ $home->{pids} })
 		{
 			$cpu += ($cpu_delta->{$pid} || 0) * $cpu_scale;
 			$ram += $ws->{$pid} || 0;
 		}
-		my $home_dir = Cygwin::win_to_posix_path(GAME_HOMES_WIN . "\\$id");
-		my ($disk, $disk_at) = status_home_disk($home_dir);
-		push @lines, sprintf("home.%d=%s|%.2f|%d|%s|%s", $id, $state->{state}, $cpu, $ram, $disk, $disk_at);
+		my $main = status_main_thread_cores($home->{pids}, $threads1, $threads2, $core_ticks);
+		my ($disk, $disk_at) = status_home_disk($home->{dir});
+		my $raw = process_window($first_running->{$id}{pids} || [], $home->{pids}, $first_detail, $last_detail, $elapsed);
+		$raw->{thread_rate} = $main if defined $main && defined $raw->{cpu_seconds};
+		$raw->{version} = 2;
+		$raw->{backend} = 'native';
+		# The panel reads storage from the volume figures when this is not linux_storage_bytes.
+		$raw->{io_kind} = 'windows_process_transfer_not_reported';
+		my $build = status_install_build($home->{dir});
+		$raw->{build} = $build if defined $build;
+		push @lines, "usage.$id=" . encode_json($raw);
+		push @lines, sprintf("home.%d=%s|%.2f|%d|%s|%s|%s", $id, $home->{state}, $cpu, $ram, $disk, $disk_at,
+			defined $main ? sprintf("%.3f", $main) : '');
 	}
 	return @lines;
 }
@@ -5155,6 +5415,36 @@ sub status_pid_tree
 		push @tree, grep { $parent->{$_} == $pid && $_ != $pid } keys %$parent;
 	}
 	return @tree;
+}
+
+# The installed Steam build of a server as "<appid>:<buildid>", read from the appmanifest files in the
+# home (the same as the Linux agent). Undef unless exactly one build is found, so the panel never
+# groups different builds together by guesswork.
+sub status_install_build
+{
+	my ($home) = @_;
+	opendir(my $dh, $home) or return undef;
+	my @dirs = ($home, map { "$home/$_" } grep { /^[\w.-]+$/ && !/^\./ && -d "$home/$_" && !-l "$home/$_" } readdir $dh);
+	closedir $dh;
+	my @builds;
+	foreach my $dir (@dirs)
+	{
+		my $steam = "$dir/steamapps";
+		next if -l $steam;
+		opendir(my $apps, $steam) or next;
+		foreach my $file (grep { /^appmanifest_\d+\.acf$/ } readdir $apps)
+		{
+			next unless -f "$steam/$file" && !-l "$steam/$file";
+			open(my $fh, '<', "$steam/$file") or next;
+			my $buf;
+			read($fh, $buf, 65536);
+			close $fh;
+			my ($app) = $file =~ /(\d+)/;
+			push @builds, "$app:$1" if $buf =~ /"buildid"\s+"(\d+)"/;
+		}
+		closedir $apps;
+	}
+	return @builds == 1 ? $builds[0] : undef;
 }
 
 # Size of a game server folder, from the disk-usage file in it ("<epoch> <bytes>").

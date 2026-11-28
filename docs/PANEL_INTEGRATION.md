@@ -174,3 +174,53 @@ server that has a status file:
 
 The Linux agent sends the same lines, plus `container.<n>=` lines for Docker containers that do
 not belong to a game server.
+
+### Resource telemetry (version 2), same shape as Linux
+
+Each `home.<id>` line has a sixth field and is followed by a `usage.<id>=<json>` line:
+
+    home.<id>=<state>|<cpu>|<ram>|<disk>|<disk_at>|<main_thread>
+
+- `main_thread`: the busiest single thread of the server's processes over the window, in cores
+  (`1.000` = one core fully busy). Source: `Win32_PerfRawData_PerfProc_Thread` (`PercentProcessorTime`
+  is a running total in 100 ns units), read only for the server's own PIDs. Empty when unknown:
+  a thread that started or ended in the window, a counter that went backwards or an unreadable
+  thread list. A panel that reads five fields ignores it.
+- `usage.<id>` keys: `version` (2), `backend` (`native`), `elapsed` (seconds), `cpu_seconds`,
+  `thread_rate` (same number as `main_thread`), `build` (`<appid>:<buildid>` when exactly one Steam
+  manifest is found), `io_kind` (`windows_process_transfer_not_reported`).
+- A process is identified by PID plus its creation time (`Win32_Process.CreationDate`, in 100 ns
+  ticks). A reused PID, a changed process tree, a process with no creation time or a CPU counter
+  that went backwards leaves the metric out. Nothing is estimated.
+- **No process I/O.** `Win32_Process` transfer counters include pipe and network traffic, so they
+  are not storage bytes and are not sent (`read_bytes`, `write_bytes`, ops are absent). The panel
+  then uses the host volume figures. Server folder size stays `disk`/`disk_at` (hourly, background).
+- **`resource_host=<json>`** (first line after `1;`), same shape as the Linux agent, `platform: windows`:
+  - `inventory`: `GSE::Resource::InventoryWin` for the drive of `GAME_HOMES_WIN` (CPU model, logical CPUs,
+    hypervisor flag, OS version, RAM and drive size).
+  - `mem_total`, `mem_available`: what this Windows sees (physical machine or VM), from the inventory.
+    `mem_available` includes standby memory; if only "free" memory could be read it is lower, which is safe.
+  - `disk_total`, `disk_available`: the game drive. `game_root`: `GAME_HOMES_WIN`.
+  - `volume`: `<drive>-<volume serial>`, for example `C:-1A2B3C4D`. `read_bps`, `write_bps`, `iops`,
+    `latency_ms`: from `Win32_PerfRawData_PerfDisk_LogicalDisk` of that drive, two readings around the window
+    (running totals, so a counter that went backwards or a different volume serial leaves them out).
+    Latency is service time per transfer (`AvgDisksecPerTransfer` over its base, divided by `Frequency_PerfTime`).
+  - `busy_cpus`: from the Cygwin `/proc/stat` totals, only if Cygwin sees as many CPUs as Windows reports.
+  - `limits`: `source: windows_visible_capacity`, `virtualization`, `logical_cpus`, `agent_applied_caps: none`,
+    `host_side_cpu_memory_limits: not_visible_from_guest` (a hypervisor's own CPU or memory limits cannot be
+    seen from inside the VM), `cpu_steal: not_reported`, `process_io: not_reported`. The panel includes `limits`
+    in the host fingerprint, so a change of CPU count or virtualization invalidates the approved calibration.
+  - **Known limits:** no CPU steal figure (the panel only checks steal on Linux), no cgroup-style cap, no
+    per-process storage I/O, and host-side contention is only covered by the operator's calibration run
+    inside the VM.
+  - **Fail closed:** the whole line is left out when the drive, volume serial, CPU model/count, virtualization
+    flag, kernel, drive size or RAM total is unknown (and individual figures are left out, never set to 0, when
+    unknown). The panel then treats the host as unavailable for placement. Hosts also need an owner-approved
+    calibration and `purpose = public` before anything is sold.
+  - Cost: each sample runs two small drive-counter PowerShell calls and one inventory call (CIM, `Get-PhysicalDisk`).
+
+Tests: `perl tests/status_telemetry_windows_test.pl` (fixture text, runs on Linux; includes the real game3
+inventory capture) and the panel's `php tests/resource_model_test.php` (accepts the same report). The PowerShell
+commands themselves are only checked on a real Windows host: run `status_sample` on a **dev** VM (never a
+customer machine) while a game server is running, compare `main_thread` with Task Manager's busiest thread,
+and confirm the `resource_host` line appears with plausible `read_bps`/`latency_ms`.
