@@ -101,17 +101,9 @@ use constant AGENT_VERSION => do {
 	$v ne '' ? $v : $Cfg::Config{version};
 };
 use constant AGENT_PROTOCOL_VERSION => 1;
-use constant WEB_ADMIN_API_KEY  => $Cfg::Config{web_admin_api_key};
-use constant WEB_API_URL => $Cfg::Config{web_api_url};
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
 use constant SCREEN_LOG_LOCAL  => $Cfg::Preferences{screen_log_local};
 use constant DELETE_LOGS_AFTER  => $Cfg::Preferences{delete_logs_after};
-use constant PORT_VALIDATION_ENABLED =>
-  defined($Cfg::Preferences{PortValidationEnabled}) ? $Cfg::Preferences{PortValidationEnabled} : 1;
-use constant STARTUP_VALIDATION_TIMEOUT =>
-  defined($Cfg::Preferences{StartupValidationTimeoutSeconds}) ? $Cfg::Preferences{StartupValidationTimeoutSeconds} : 180;
-use constant PORT_CHECK_INTERVAL_SECONDS =>
-  defined($Cfg::Preferences{PortCheckIntervalSeconds}) ? $Cfg::Preferences{PortCheckIntervalSeconds} : 5;
 use constant WINDOWS_HOME_ACL_ISOLATION =>
   defined($Cfg::Preferences{windows_home_acl_isolation}) ? $Cfg::Preferences{windows_home_acl_isolation} : 1;
 use constant CONTAINER_RUNTIME_ENABLED =>
@@ -138,8 +130,6 @@ use constant SCREEN_LOGS_DIR =>
 use constant WATCHDOG_MODE => 1;
 # Install root: the agent may run from AgentScripts (Windows) or from the install folder (Linux).
 use constant WD_ROOT_DIR => (AGENT_RUN_DIR =~ m{[/\\]AgentScripts/?$}i) ? Path::Class::Dir->new(AGENT_RUN_DIR)->parent : Path::Class::Dir->new(AGENT_RUN_DIR);
-use constant WATCHDOG_DIR => WD_ROOT_DIR->subdir('watchdog');
-use constant WD_HOMES_DIR => WD_ROOT_DIR->subdir('home');
 # Windows path of this install's root, the Cygwin root (C:\GSE\Agent for the default install).
 # Game homes, backups and the start/stop scripts are found from it, so a second agent
 # installed in another folder never touches the first agent's servers.
@@ -976,86 +966,6 @@ sub create_screen_cmd
 
 }
 
-sub batch_escape_double_percent
-{
-	my ($value) = @_;
-	$value = "" unless(defined($value));
-	$value =~ s/%/%%/g;
-	return $value;
-}
-
-# Escapes values that are written inside CMD set "name=value" assignments.
-sub batch_assignment_value
-{
-	my ($value) = @_;
-	$value = "" unless(defined($value));
-	$value =~ s/\^/^^/g;
-	$value = batch_escape_double_percent($value);
-	$value =~ s/!/^^!/g;
-	$value =~ s/&/^&/g;
-	$value =~ s/\|/^|/g;
-	$value =~ s/</^</g;
-	$value =~ s/>/^>/g;
-	$value =~ s/\r?\n/ /g;
-	return $value;
-}
-
-# Normalizes the optional Windows START priority hint into one supported switch.
-sub windows_start_priority_switch_without_decrypt
-{
-	my ($priority_class) = @_;
-	$priority_class = "" unless(defined($priority_class));
-	$priority_class =~ s/^\s+|\s+$//g;
-	return ("", "") if($priority_class eq "");
-
-	$priority_class =~ s{^/}{};
-	my $priority_key = lc($priority_class);
-	$priority_key =~ s/[\s_-]+//g;
-
-	my %priority_switches = (
-		low => "/low",
-		idle => "/low",
-		belownormal => "/belownormal",
-		normal => "/normal",
-		abovenormal => "/abovenormal",
-		high => "/high",
-		realtime => "/realtime",
-	);
-
-	return ($priority_switches{$priority_key}, "") if(exists($priority_switches{$priority_key}));
-	return (undef, "unsupported Windows START priority class: $priority_class");
-}
-
-# Derives the pathless executable name used after the BAT changes into
-# GAME_WORKDIR, and rejects names that are unsafe to emit into CMD.
-sub windows_relative_game_executable_name_without_decrypt
-{
-	my ($game_file) = @_;
-	$game_file = "" unless(defined($game_file));
-	$game_file =~ s/^\s+|\s+$//g;
-	return (undef, "game executable path is required") if($game_file eq "");
-	return (undef, "game executable path must not contain control characters") if($game_file =~ /[\x00-\x1f\x7f]/);
-	return (undef, "game executable path must not contain quotes") if($game_file =~ /"/);
-	return (undef, "game executable path must not end with a separator") if($game_file =~ /[\\\/]\z/);
-
-	my ($relative_name) = $game_file =~ /([^\\\/]+)\z/;
-	return (undef, "game executable filename is required") unless(defined($relative_name) && $relative_name ne "");
-	return (undef, "game executable filename must not contain traversal") if($relative_name eq "." || $relative_name eq "..");
-	return (undef, "game executable filename must not contain a Windows drive or stream prefix") if($relative_name =~ /:/);
-	return (undef, "game executable filename must not contain Windows wildcard characters") if($relative_name =~ /[*?]/);
-	return (undef, "game executable filename must not contain BAT metacharacters") if($relative_name =~ /[&|<>^%!]/);
-	return (undef, "game executable filename must not end with a dot or space") if($relative_name =~ /[. ]\z/);
-	return (undef, "game executable filename must contain only letters, digits, dot, underscore, and hyphen")
-		if($relative_name !~ /\A[A-Za-z0-9._-]+\z/);
-
-	my $reserved_check = $relative_name;
-	$reserved_check =~ s/[. ].*\z//;
-	return (undef, "game executable filename uses a reserved Windows device name")
-		if($reserved_check =~ /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i);
-
-	return ($relative_name, "");
-}
-
 # Builds the stable Windows console title prefix shared by the generated BAT and
 # the agent-side Start/Stop verification code.
 sub windows_lifecycle_instance_without_decrypt
@@ -1848,9 +1758,8 @@ sub gm_status_reply {
 	$home_id =~ s/[^0-9]//g;
 	my $st = gm()->read_state($home_id);
 	my $s  = $st->{state};
-	my %ui = (RUNNING => 'RUNNING', STARTING => 'STARTING', STOPPED => 'OFFLINE', STOPPING => 'STOPPING', FAILED => 'FAILED', UNKNOWN => 'UNKNOWN');
 	return {
-		status => ($ui{$s} // 'OFFLINE'), state => $s,
+		status => GameManager::panel_status_for($s), state => $s,
 		ready => ($s eq 'RUNNING' && $st->{process_running} && $st->{port_listening} ? 1 : 0),
 		process_running => ($st->{process_running} ? 1 : 0),
 		session_running => ($st->{session_running} ? 1 : 0),
@@ -1967,19 +1876,6 @@ sub set_desired_state_without_decrypt
 	}
 	unlink($opposite) if($opposite ne "" && -e $opposite);
 	return 1;
-}
-
-# Reads desired state as fail-safe intent: anything except one valid marker is stopped.
-sub read_desired_state_without_decrypt
-{
-	my ($home_path) = @_;
-	return "stopped" unless(defined($home_path) && $home_path ne "" && -d $home_path);
-	my $running = get_desired_state_file_without_decrypt($home_path, "running");
-	my $stopped = get_desired_state_file_without_decrypt($home_path, "stopped");
-	my $has_running = ($running ne "" && -f $running && -r $running) ? 1 : 0;
-	my $has_stopped = ($stopped ne "" && -f $stopped && -r $stopped) ? 1 : 0;
-	return "running" if($has_running && !$has_stopped);
-	return "stopped";
 }
 
 sub get_pid_metadata_path
@@ -2537,306 +2433,10 @@ sub get_screen_pid_without_decrypt
 	return "";
 }
 
-sub add_expected_port
-{
-	my ($ports, $seen, $name, $port, $protocol) = @_;
-	return unless(defined($port) && $port =~ /^[0-9]+$/ && $port > 0 && $port <= 65535);
-	$protocol = "any" unless(defined($protocol) && $protocol =~ /^(tcp|udp|any)$/i);
-	$protocol = lc($protocol);
-	my $key = $protocol . ":" . $port;
-	return if($seen->{$key});
-	$seen->{$key} = 1;
-	push(@$ports, {name => $name, port => int($port), protocol => $protocol});
-}
-
-sub parse_port_list
-{
-	my ($ports, $seen, $name, $value) = @_;
-	return unless(defined($value) && $value ne "");
-	foreach my $part (split(/[,\s;]+/, $value))
-	{
-		next if($part eq "");
-		if($part =~ /^([0-9]{1,5})(?:\/(tcp|udp|any))?$/i ||
-		   $part =~ /^(tcp|udp|any):([0-9]{1,5})$/i)
-		{
-			my ($port, $protocol);
-			if($part =~ /^([0-9]{1,5})(?:\/(tcp|udp|any))?$/i)
-			{
-				($port, $protocol) = ($1, $2 || "any");
-			}
-			else
-			{
-				($protocol, $port) = ($1, $2);
-			}
-			add_expected_port($ports, $seen, $name, $port, $protocol);
-		}
-	}
-}
-
-sub build_expected_ports
-{
-	my ($server_port, $query_port, $rcon_port) = @_;
-	my @ports;
-	my %seen;
-	parse_port_list(\@ports, \%seen, "game", $server_port);
-	parse_port_list(\@ports, \%seen, "query", $query_port);
-	parse_port_list(\@ports, \%seen, "rcon", $rcon_port);
-	return @ports;
-}
-
-sub collect_listening_ports_without_decrypt
-{
-	my (%listening_tcp, %listening_udp);
-	my $ps_cmd = q!powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "\$p=[System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties();\$p.GetActiveTcpListeners()|ForEach-Object{'TCP '+\$_.Port};\$p.GetActiveUdpListeners()|ForEach-Object{'UDP '+\$_.Port}" 2>/dev/null!;
-	my $out = `$ps_cmd`;
-
-	if(defined($out) && $out =~ /\S/)
-	{
-		foreach my $line (split(/\r?\n/, $out))
-		{
-			$listening_tcp{$1} = 1 if($line =~ /^TCP\s+([0-9]{1,5})$/i);
-			$listening_udp{$1} = 1 if($line =~ /^UDP\s+([0-9]{1,5})$/i);
-		}
-		return (\%listening_tcp, \%listening_udp) if(keys(%listening_tcp) || keys(%listening_udp));
-	}
-
-	$out = `netstat -an 2>/dev/null`;
-	foreach my $line (split(/\r?\n/, $out))
-	{
-		if($line =~ /^\s*TCP\s+\S+[:.]([0-9]{1,5})\s+\S+\s+LISTENING/i)
-		{
-			$listening_tcp{$1} = 1;
-		}
-		elsif($line =~ /^\s*UDP\s+\S+[:.]([0-9]{1,5})\s+/i)
-		{
-			$listening_udp{$1} = 1;
-		}
-	}
-	return (\%listening_tcp, \%listening_udp);
-}
-
-sub validate_expected_ports
-{
-	my (@expected_ports) = @_;
-	my ($listening_tcp, $listening_udp) = collect_listening_ports_without_decrypt();
-	my (@listening, @missing);
-
-	foreach my $expected (@expected_ports)
-	{
-		my $port = $expected->{port};
-		my $protocol = $expected->{protocol};
-		my $found = 0;
-		$found = 1 if(($protocol eq "tcp" || $protocol eq "any") && $listening_tcp->{$port});
-		$found = 1 if(($protocol eq "udp" || $protocol eq "any") && $listening_udp->{$port});
-		if($found)
-		{
-			push(@listening, $expected);
-		}
-		else
-		{
-			push(@missing, $expected);
-		}
-	}
-	return (\@listening, \@missing);
-}
-
-sub has_listening_port_named
-{
-	my ($ports, $name) = @_;
-	foreach my $port (@$ports)
-	{
-		return 1 if($port->{name} eq $name);
-	}
-	return 0;
-}
-
-sub is_port_listening_without_decrypt
-{
-	my ($server_ip, $port, $protocol) = @_;
-	return 0 unless(defined($port) && $port =~ /^[0-9]+$/ && $port > 0 && $port <= 65535);
-	$protocol = "any" unless(defined($protocol) && $protocol =~ /^(tcp|udp|any)$/i);
-	my ($listening_tcp, $listening_udp) = collect_listening_ports_without_decrypt();
-	return 1 if(($protocol eq "tcp" || $protocol eq "any") && $listening_tcp->{$port});
-	return 1 if(($protocol eq "udp" || $protocol eq "any") && $listening_udp->{$port});
-	return 0;
-}
-
-sub get_agent_cpu_usage_percent
-{
-	open(STAT, '/proc/stat') or return "";
-	my $line = <STAT>;
-	close STAT;
-	return "" unless(defined($line) && $line =~ /^cpu\s+/);
-	my @first = split(/\s+/, $line);
-	sleep 1;
-	open(STAT, '/proc/stat') or return "";
-	$line = <STAT>;
-	close STAT;
-	return "" unless(defined($line) && $line =~ /^cpu\s+/);
-	my @second = split(/\s+/, $line);
-	my $idle_diff = ($second[4] || 0) - ($first[4] || 0);
-	my $total_first = 0;
-	my $total_second = 0;
-	for(my $i = 1; $i < @first; $i++) { $total_first += $first[$i] || 0; }
-	for(my $i = 1; $i < @second; $i++) { $total_second += $second[$i] || 0; }
-	my $total_diff = $total_second - $total_first;
-	return "" if($total_diff <= 0);
-	return sprintf("%.2f", (100 * ($total_diff - $idle_diff)) / $total_diff);
-}
-
-sub get_agent_memory_usage_percent
-{
-	my($total, $available, $free, $buffers, $cached) = qw(0 0 0 0 0);
-	open(STAT, '/proc/meminfo') or return "";
-	while (<STAT>)
-	{
-		$total += $1 if /MemTotal:\s+(\d+) kB/;
-		$available += $1 if /MemAvailable:\s+(\d+) kB/;
-		$free += $1 if /MemFree:\s+(\d+) kB/;
-		$buffers += $1 if /Buffers:\s+(\d+) kB/;
-		$cached += $1 if /^Cached:\s+(\d+) kB/;
-	}
-	close STAT;
-	return "" if($total <= 0);
-	my $used = $available > 0 ? $total - $available : $total - $free - $buffers - $cached;
-	return sprintf("%.2f", (100 * $used) / $total);
-}
-
 sub server_status_without_decrypt
 {
 	my ($home_id, $server_ip, $server_port, $query_port, $rcon_port, $startup_timeout, $state_hint) = @_;
 	return gm_status_reply($home_id);
-	$startup_timeout = STARTUP_VALIDATION_TIMEOUT unless(defined($startup_timeout) && $startup_timeout =~ /^[0-9]+$/ && $startup_timeout > 0);
-	$query_port = "" unless(defined($query_port) && $query_port =~ /^[0-9,;:\s\/a-zA-Z]+$/);
-	$rcon_port = "" unless(defined($rcon_port) && $rcon_port =~ /^[0-9,;:\s\/a-zA-Z]+$/);
-	$state_hint = "" unless(defined($state_hint));
-
-	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-	my $session_running = is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1 ? 1 : 0;
-	my $screen_pid = $session_running ? get_screen_pid_without_decrypt($home_id) : "";
-	my $pid_meta = read_pid_metadata($home_id);
-	my $windows_pid = defined($pid_meta->{windows_pid}) ? $pid_meta->{windows_pid} : "";
-	my $game_pid = defined($pid_meta->{game_pid}) ? $pid_meta->{game_pid} : "";
-	my $pid_running = 0;
-	$pid_running = 1 if($screen_pid ne "" && is_pid_alive_without_decrypt($screen_pid) == 1);
-	$pid_running = 1 if(!$pid_running && $windows_pid ne "" && is_pid_alive_without_decrypt($windows_pid) == 1);
-	$pid_running = 1 if(!$pid_running && $game_pid ne "" && is_pid_alive_without_decrypt($game_pid) == 1);
-	my $process_running = ($session_running || $pid_running) ? 1 : 0;
-	# A saved STOPPED state is authoritative: stale PIDs must not make a stopped server look running.
-	my (undef, $saved_hint) = read_status_hint($home_id);
-	if (defined $saved_hint && $saved_hint eq "STOPPED") { $session_running = 0; $pid_running = 0; $process_running = 0; }
-	my @expected_ports = build_expected_ports($server_port, $query_port, $rcon_port);
-	my ($listening_ports, $missing_ports) = PORT_VALIDATION_ENABLED ? validate_expected_ports(@expected_ports) : ([], []);
-	my $expected_count = scalar(@expected_ports);
-	my $listening_count = scalar(@$listening_ports);
-	my $missing_count = scalar(@$missing_ports);
-	my $game_port_listening = has_listening_port_named($listening_ports, "game");
-	my $query_port_listening = has_listening_port_named($listening_ports, "query");
-	my $rcon_port_listening = has_listening_port_named($listening_ports, "rcon");
-	if(!PORT_VALIDATION_ENABLED)
-	{
-		$game_port_listening = is_port_listening_without_decrypt($server_ip, $server_port);
-		$query_port_listening = $query_port ne "" ? is_port_listening_without_decrypt($server_ip, $query_port) : 0;
-		$rcon_port_listening = $rcon_port ne "" ? is_port_listening_without_decrypt($server_ip, $rcon_port) : 0;
-	}
-	my ($hint_timestamp, $stored_hint) = read_status_hint($home_id);
-	my $effective_hint = $state_hint ne "" ? $state_hint : $stored_hint;
-	if($game_port_listening && $stored_hint eq "STARTING") { write_status_hint($home_id, "RUNNING"); $stored_hint = "RUNNING"; $effective_hint = "RUNNING" if($state_hint eq ""); }
-	my $last_error = "";
-	my $status = "UNKNOWN";
-	my $status_state = "Unknown";
-	my $ready = 0;
-
-	if(!$process_running && ((!PORT_VALIDATION_ENABLED && $game_port_listening) || ($expected_count > 0 && $listening_count > 0)))
-	{
-		$status = "WARNING";
-		$status_state = "Warning";
-		$last_error = "Required port is listening but the managed screen session is not running.";
-	}
-	elsif($process_running)
-	{
-		if(!PORT_VALIDATION_ENABLED && $game_port_listening)
-		{
-			$status = "ONLINE";
-			$status_state = "Running";
-			$ready = 1;
-		}
-		elsif(PORT_VALIDATION_ENABLED && $expected_count > 0 && $missing_count == 0)
-		{
-			$status = "ONLINE";
-			$status_state = "Running";
-			$ready = 1;
-		}
-		elsif(PORT_VALIDATION_ENABLED && $expected_count > 0 && $listening_count > 0)
-		{
-			$status = "ONLINE";
-			$status_state = "Warning";
-			$ready = 1;
-			$last_error = "Process/session exists, but some required ports are not listening.";
-		}
-		elsif($effective_hint eq "STOPPING")
-		{
-			$status = "STOPPING";
-			$status_state = "Stopping";
-		}
-		elsif($hint_timestamp > 0 && (time() - $hint_timestamp) > $startup_timeout)
-		{
-			$status = "UNRESPONSIVE";
-			$status_state = "Failed";
-			$last_error = "Process/session exists but no required ports are listening after startup timeout.";
-		}
-		else
-		{
-			$status = "STARTING";
-			$status_state = "Starting";
-		}
-	}
-	else
-	{
-		$status = "OFFLINE";
-		$status_state = "Stopped";
-	}
-
-	my $status_info = {
-		home_id => $home_id,
-		status => $status,
-		StatusState => $status_state,
-		status_state => $status_state,
-		ready => $ready,
-		ProcessRunning => $process_running,
-		process_running => $process_running,
-		session_running => $session_running,
-		pid_running => $pid_running,
-		game_port_listening => $game_port_listening ? 1 : 0,
-		query_port_listening => $query_port_listening ? 1 : 0,
-		rcon_port_listening => $rcon_port_listening ? 1 : 0,
-		PortValidationEnabled => PORT_VALIDATION_ENABLED ? 1 : 0,
-		StartupValidationTimeoutSeconds => $startup_timeout,
-		PortCheckIntervalSeconds => PORT_CHECK_INTERVAL_SECONDS,
-		ExpectedPorts => \@expected_ports,
-		expected_ports => \@expected_ports,
-		ListeningPorts => $listening_ports,
-		listening_ports => $listening_ports,
-		MissingPorts => $missing_ports,
-		missing_ports => $missing_ports,
-		CPUUsage => get_agent_cpu_usage_percent(),
-		MemoryUsage => get_agent_memory_usage_percent(),
-		pid => $game_pid ne "" ? $game_pid : ($windows_pid ne "" ? $windows_pid : $screen_pid),
-		screen_pid => $screen_pid,
-		windows_pid => $windows_pid,
-		linux_pid => "",
-		session_name => $screen_id,
-		ip => $server_ip,
-		port => $server_port,
-		query_port => $query_port,
-		rcon_port => $rcon_port,
-		game_port => $server_port,
-		last_error => $last_error,
-		query_info => ""
-	};
-	apply_watchdog_status_without_decrypt($status_info, $home_id);
-	record_server_state_transition($status_info);
-	return $status_info;
 }
 
 # Universal startup function
@@ -3551,53 +3151,6 @@ sub stop_server_without_decrypt
 	return 0;
 
 	# 1. Tell the watchdog and bot to exit.
-	if (open(my $sf, '>', "$home_path/status.stopped")) { close($sf); }
-
-	# 2. Kill the PIDs we recorded for the game and the bot.
-	foreach my $pidfile ("$home_path/game.pid", "$home_path/bot.pid")
-	{
-		next unless(-e $pidfile);
-		open(my $ph, '<', $pidfile) or next;
-		my $pid = <$ph>;
-		close($ph);
-		if (defined $pid) { $pid =~ s/\s+//g; system("taskkill /F /T /PID $pid >nul 2>&1") if($pid =~ /^\d+$/); }
-	}
-
-	# 3. Kill whatever process owns the game port, even if its PID file is gone.
-	if (defined $server_port && $server_port =~ /^\d+$/)
-	{
-		my @net = (`netstat -ano -p UDP 2>nul`, `netstat -ano -p TCP 2>nul`);
-		my %owners;
-		foreach my $line (@net)
-		{
-			next unless($line =~ /:$server_port\s/);
-			my ($pid) = $line =~ /(\d+)\s*$/;
-			$owners{$pid} = 1 if(defined $pid && $pid > 4);
-		}
-		foreach my $pid (keys %owners) { system("taskkill /F /T /PID $pid >nul 2>&1"); }
-	}
-
-	# 4. Close the screen sessions for this server (watchdog and bot).
-	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-	system("screen -S $screen_id -X quit >/dev/null 2>&1");
-	system("screen -S ${screen_id}_bot -X quit >/dev/null 2>&1");
-	# Quitting screen can fail and leave the session alive. Kill any session process left for this server by PID.
-	foreach my $sid ($screen_id, "${screen_id}_bot")
-	{
-		foreach my $line (`screen -ls 2>/dev/null`)
-		{
-			if ($line =~ /^\s*(\d+)\.\Q$sid\E\s/) { my $spid = $1; system("kill -9 $spid >/dev/null 2>&1"); logger "Killed leftover screen session $sid (pid $spid)."; }
-		}
-	}
-
-	# 5. Clear the startup flag and record the server as stopped.
-	my $startup_file = Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port");
-	unlink($startup_file) if(-e $startup_file);
-	set_desired_state_without_decrypt($home_path, "stopped");
-	write_status_hint($home_id, "STOPPED");
-	foreach my $pf ("$home_path/game.pid", "$home_path/bot.pid") { unlink($pf) if(-e $pf); }
-	logger "Stop completed for HOME ID:$home_id.";
-	return 0;
 }
 
 sub verify_runtime_stop_complete_without_decrypt
@@ -6271,20 +5824,6 @@ sub fastdl_create_config
 	return 1;
 }
 
-sub agent_read_first_line
-{
-	my ($path) = @_;
-	return '' unless(defined($path) && -f $path);
-	if(open(my $fh, '<', $path))
-	{
-		my $line = <$fh>;
-		close($fh);
-		chomp($line) if defined($line);
-		return defined($line) ? $line : '';
-	}
-	return '';
-}
-
 sub agent_version
 {
 	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
@@ -6525,14 +6064,6 @@ sub agent_release_update
 	my ($payload) = decrypt_params(@_);
 	my %cfg = component_update_parse_payload($payload);
 	return start_agent_update(%cfg);
-}
-
-sub component_update_shell_quote
-{
-	my ($value) = @_;
-	$value = '' unless defined $value;
-	$value =~ s/'/'"'"'/g;
-	return "'" . $value . "'";
 }
 
 sub component_update_response
@@ -7556,154 +7087,6 @@ sub get_workshop_mods_info()
 	return -1;
 }
 
-sub get_setting_using_api
-{
-	my ($setting_name) = @_;
-
-	if(defined WEB_API_URL && WEB_API_URL ne "" && defined WEB_ADMIN_API_KEY && WEB_ADMIN_API_KEY ne ""){
-		my $url = WEB_API_URL . "?setting/get&setting_name=" . $setting_name . "&token=" . WEB_ADMIN_API_KEY;
-		my $ua = LWP::UserAgent->new;
-		$ua->agent('Mozilla/5.0');
-		$ua->timeout(5);
-		$ua->ssl_opts( verify_hostname => 0 ,SSL_verify_mode => 0x00);
-		my $response = $ua->get($url);
-		return $response->decoded_content();
-	}
-
-	return -1;
-}
-
 sub is_integer {
    defined $_[0] && $_[0] =~ /^[+-]?\d+$/;
-}
-
-sub get_minecraft_rcon_port{
-	my ($home_dir) = @_;
-	my $port = -1;
-	my $findStr = "rcon.port=";
-	my $file = Path::Class::File->new($home_dir, "server.properties");
-
-	open(FH, '<', $file) or return -1;
-
-	while(<FH>){
-		if (begins_with($_,$findStr)){
-			$port = int(substr($_, length($findStr)));
-			last;
-		}
-	}
-
-	close(FH);
-
-	return $port;
-}
-
-sub begins_with
-{
-    return substr($_[0], 0, length($_[1])) eq $_[1];
-}
-
-# ---- Watchdog integration (WATCHDOG_MODE) -------------------------------------------
-# Converts a Windows path (C:\...) to a Cygwin path (/cygdrive/c/...). Other paths pass through.
-sub wd_cygpath_without_decrypt
-{
-	my ($p) = @_;
-	return $p unless(defined $p);
-	if($p =~ /^([A-Za-z]):[\\\/](.*)$/)
-	{
-		my ($d, $rest) = (lc($1), $2);
-		$rest =~ s/\\/\//g;
-		return "/cygdrive/$d/$rest";
-	}
-	$p =~ s/\\/\//g;
-	return $p;
-}
-
-# Single-quotes a value for bash.
-sub wd_shell_quote_without_decrypt
-{
-	my ($v) = @_;
-	$v = "" unless(defined $v);
-	$v =~ s/'/'\\''/g;
-	return "'$v'";
-}
-
-# Start a home through its watchdog. The watchdog launches the game and owns status from here.
-sub watchdog_start_without_decrypt
-{
-	my ($home_id, $mgmt, $run_dir, $startup_cmd, $port, $ip, $game_key) = @_;
-	my $script = WATCHDOG_DIR->file('watchdog_script.sh')->stringify;
-	if(!-e $script)
-	{
-		logger "Watchdog start refused for HOME ID:$home_id: watchdog script missing at $script.";
-		return -15;
-	}
-	if(!defined $startup_cmd || $startup_cmd eq "")
-	{
-		logger "Watchdog start refused for HOME ID:$home_id: start command is empty.";
-		return -14;
-	}
-	my $mgmt_path = defined $mgmt && $mgmt ne "" ? $mgmt : WD_HOMES_DIR->subdir($home_id)->stringify;
-	mkdir $mgmt_path unless(-d $mgmt_path);
-	# An explicit start from the panel is an operator action: clear the crash history from the previous run.
-	unlink(File::Spec->catfile($mgmt_path, "status.env"));
-	# The start line goes into start.cmd in the home folder, so no quoting is needed on the way to cmd.exe.
-	my $cmd_file = File::Spec->catfile($mgmt_path, "serverStart.bat");
-	if (defined($startup_cmd) && $startup_cmd ne "") {
-	open(my $cf, '>', File::Spec->catfile($mgmt_path, "start.cmd")) or do { logger "Watchdog start refused for HOME ID:$home_id: cannot write start.cmd ($!)."; return -14; };
-	print $cf "\@echo off\r\n" . $startup_cmd . "\r\n";
-	close($cf);
-	$cmd_file = File::Spec->catfile($mgmt_path, "start.cmd");
-	}
-	my $cmd = "/cygdrive/c/Windows/System32/cmd.exe /C " . wd_shell_quote_without_decrypt($cmd_file);
-	open(my $fh, '>', File::Spec->catfile($mgmt_path, 'launch.env')) or do { logger "Watchdog start refused for HOME ID:$home_id: cannot write launch.env in $mgmt_path ($!)."; return -14; };
-	# run_dir is relative to the home folder (game_key/exe_location); the watchdog needs the full path.
-	my $abs_run = ($run_dir =~ m{^([A-Za-z]:|/)}) ? $run_dir : File::Spec->catdir($mgmt_path, $run_dir);
-	print $fh "GAME_DIR=" . wd_shell_quote_without_decrypt(wd_cygpath_without_decrypt($abs_run)) . "\n";
-	print $fh "GAME_CMD=" . wd_shell_quote_without_decrypt($cmd) . "\n";
-	print $fh "GAME_PORT=" . wd_shell_quote_without_decrypt($port) . "\n";
-	print $fh "GAME_PROTO=tcp\n";
-	close($fh);
-	open(my $rq, '>', File::Spec->catfile($mgmt_path, 'request')) or return -14;
-	print $rq "RUNNING\n";
-	close($rq);
-	# Record the desired state where the restore step reads it, then run the restore once for this home.
-	my $startups = GAME_STARTUP_DIR->stringify;
-	if(open(my $sf, '>', File::Spec->catfile($startups, "status-$home_id")))
-	{
-		print $sf time() . ",STARTING\n";
-		close($sf);
-	}
-	my $bash_exe = 'bash';
-	for my $cand (WD_ROOT_DIR->file('bin', 'bash.exe')->stringify, '/bin/bash.exe')
-	{
-		if(-e $cand) { $bash_exe = $cand; last; }
-	}
-	# The restore script calls setsid and bash by name, so the install's Cygwin folders must be on PATH for this call.
-	local $ENV{PATH} = join(';', WD_ROOT_DIR->subdir('bin')->stringify, WD_ROOT_DIR->subdir('usr', 'bin')->stringify, $ENV{PATH} || '');
-	my $rc = system($bash_exe, wd_cygpath_without_decrypt(WATCHDOG_DIR->file('restore_script.sh')->stringify),
-		wd_cygpath_without_decrypt($startups), wd_cygpath_without_decrypt(WD_HOMES_DIR->stringify),
-		wd_cygpath_without_decrypt(WATCHDOG_DIR->stringify));
-	logger "Watchdog start requested for HOME ID:$home_id (restore rc=$rc).";
-	return 1;
-}
-
-# Reads <home>/status.env written by the watchdog and maps it onto the status fields the panel uses.
-sub apply_watchdog_status_without_decrypt
-{
-	my ($info, $home_id) = @_;
-	my $file = File::Spec->catfile(WD_HOMES_DIR->subdir($home_id)->stringify, 'status.env');
-	return 0 unless(-e $file && open(my $fh, '<', $file));
-	my %e;
-	while(my $line = <$fh>) { chomp $line; my ($k, $v) = split(/=/, $line, 2); $e{$k} = $v if defined $k; }
-	close($fh);
-	my %map = (RUNNING => 'ONLINE', STARTING => 'STARTING', STOPPING => 'STOPPING', STOPPED => 'OFFLINE',
-		CRASHED => 'CRASHED', CRASHED_LIMIT => 'CRASHED_LIMIT', ERROR => 'ERROR');
-	my $state = $e{state} || 'UNKNOWN';
-	$info->{status} = $map{$state} || $state;
-	$info->{status_state} = $state;
-	$info->{process_running} = $e{alive} ? 1 : 0;
-	$info->{game_port_listening} = $e{port_open} ? 1 : 0;
-	$info->{pid} = $e{pid} || '';
-	$info->{last_error} = ($state eq 'ERROR' || $state eq 'CRASHED_LIMIT') ? ($e{reason} || $state) : '';
-	return 1;
 }
