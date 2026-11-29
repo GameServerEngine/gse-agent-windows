@@ -175,7 +175,6 @@ done
 	echo "Writing Config file - $cfgfile"
 
 	echo "%Cfg::Config = (
-	logfile => '${agent_home}/agent_core.log',
 	listen_port  => '${port}',
 	listen_ip => '${ip}',
 	version => '${AGENT_VERSION}',

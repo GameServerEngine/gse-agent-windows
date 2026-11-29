@@ -89,7 +89,8 @@ use constant AGENT_RUN_DIR => getcwd();
 # Load our config file values
 use constant AGENT_KEY	  => $Cfg::Config{key};
 use constant AGENT_IP	   => $Cfg::Config{listen_ip};
-use constant AGENT_LOG_FILE => $Cfg::Config{logfile};
+# One fixed log name on every agent, Linux and Windows alike: the panel reads ./agent_core.log. It is not a setting.
+use constant AGENT_LOG_FILE => AGENT_RUN_DIR . '/agent_core.log';
 use constant AGENT_PORT	 => $Cfg::Config{listen_port};
 # The release tag is written to release_version.txt by the update helper.
 # Cfg/Config.pm is per-install and is not replaced by updates, so it is only a fallback.

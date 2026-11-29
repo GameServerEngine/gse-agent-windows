@@ -953,7 +953,6 @@ function Write-AgentConfiguration {
 
     $configLines = @(
         "%Cfg::Config = (",
-        "`tlogfile => '/AgentScripts/agent_core.log',",
         "`tlisten_port => '$listenPort',",
         "`tlisten_ip => '$listenIp',",
         "`tversion => 'v1.4',",

@@ -212,7 +212,6 @@ function WriteLf([string]$File, [string[]]$Lines) {
 $version = (Get-Content "$AgentDir\VERSION" -ErrorAction SilentlyContinue | Select-Object -First 1)
 WriteLf "$CfgDir\Config.pm" @(
     "%Cfg::Config = (",
-    "`tlogfile => '/AgentScripts/agent_core.log',",
     "`tlisten_port => '$AgentPort',",
     "`tlisten_ip => '$ListenIp',",
     "`tversion => '$(PerlQuote $version)',",
