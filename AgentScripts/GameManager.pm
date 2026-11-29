@@ -64,6 +64,9 @@ sub new {
 		# permissive so command/state tests do not depend on the host filesystem.
 		executable_exists => $args{executable_exists} // sub { 1 },
 		log             => $args{log}             // sub { },
+		# Sends one agent event to the panel: ($event_type, $severity, \%fields). The agents pass their
+		# queue_agent_event. Called for every state change the panel should hear about (see state_change_event).
+		report_event    => $args{report_event}    // sub { },
 		killed          => [],   # PIDs killed since the last launch, written to the launch log line
 		# Seconds a launched game may stay STARTING before it counts as hung (5 minutes).
 		# A server's own start_timeout value in its state file overrides this.
@@ -176,8 +179,69 @@ sub _set {
 		my $line = ($h->{id} =~ /^(\d+)-bot$/) ? "Bot for server ID $1 $state" : "Server ID $h->{id} $state";
 		$line .= ": $reason" if $reason ne '';
 		$self->{log}->($line);
+		$self->_report_state_change($h, $old, $state);
 	}
 	return $h;
+}
+
+# Tells the panel about a state change (crash, start confirmed, automatic restart...). A failure to
+# report is logged and never stops the game manager: the state file is already written.
+sub _report_state_change {
+	my ($self, $h, $old, $new) = @_;
+	my $event = state_change_event($old, $new, $h);
+	return unless $event;
+	my $fields = {
+		home_id        => $h->{id},
+		state          => $new,
+		previous_state => $old,
+		status         => panel_status_for($new),
+		reason         => $h->{reason} // '',
+		pid            => $h->{pid} // '',
+		game_port      => $h->{port} // '',
+		message        => $event->{message},
+	};
+	my $ok = eval { $self->{report_event}->($event->{type}, $event->{severity}, $fields); 1 };
+	$self->{log}->("$h->{id}: could not report $event->{type}: $@") unless $ok;
+}
+
+# The agent event for one change of a game server's state, or undef when the panel does not need it.
+# Bots ("49-bot") report nothing. The crash times stay in the state file until a fresh Start clears them,
+# so a start that follows a crash is an automatic restart.
+# There is no server_port_restored: a port that stays closed for three checks counts as a crash, and its
+# return is reported as automatic_restart_succeeded.
+sub state_change_event {
+	my ($old, $new, $h) = @_;
+	return undef unless ($h->{id} // '') =~ /^\d+$/;
+	my $after_crash = ($h->{crashes} // '') ne '' ? 1 : 0;
+	my $reason = $h->{reason} // '';
+	if ($new eq 'CRASHED') {
+		return { type => 'server_crash_detected', severity => 'error', message => "The game server stopped unexpectedly: $reason." };
+	}
+	if ($new eq 'HUNG') {
+		return { type => 'server_unresponsive', severity => 'warning', message => "The game server hung while starting ($reason). It is started again." };
+	}
+	if ($new eq 'STARTING' && $old eq 'CRASHED') {
+		return { type => 'automatic_restart_started', severity => 'warning', message => 'The game server is restarted after a crash.' };
+	}
+	if ($new eq 'RUNNING' && $old eq 'STARTING' && $after_crash) {
+		return { type => 'automatic_restart_succeeded', severity => 'info', message => 'The game server runs again after a crash.' };
+	}
+	if ($new eq 'RUNNING') {
+		return { type => 'server_start_confirmed', severity => 'info', message => 'The game server is running and its port answers.' };
+	}
+	if ($new eq 'FAILED' && $after_crash && ($old eq 'CRASHED' || $old eq 'STARTING')) {
+		return { type => 'automatic_restart_failed', severity => 'error', message => "The game server could not be restarted after a crash: $reason." };
+	}
+	if ($new eq 'FAILED') {
+		return { type => 'server_start_failed', severity => 'error', message => "The game server could not be started: $reason." };
+	}
+	if ($new eq 'STOPPING') {
+		return { type => 'server_stop_failed', severity => 'error', message => "The game server did not stop: $reason." };
+	}
+	if ($new eq 'STOPPED' && $old ne 'OFFLINE' && $old ne 'UNKNOWN') {
+		return { type => 'server_stop_confirmed', severity => 'info', message => 'The game server is stopped and its port is free.' };
+	}
+	return undef;
 }
 
 # ---- Folders: which processes belong to this server, which to another one ----

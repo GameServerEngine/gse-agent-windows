@@ -127,7 +127,6 @@ use constant STEAMCMD_CLIENT_BIN =>
   Path::Class::File->new(STEAMCMD_CLIENT_DIR, 'steamcmd.exe');
 use constant SCREEN_LOGS_DIR =>
   Path::Class::Dir->new(AGENT_RUN_DIR, 'screenlogs');
-use constant WATCHDOG_MODE => 1;
 # Install root: the agent may run from AgentScripts (Windows) or from the install folder (Linux).
 use constant WD_ROOT_DIR => (AGENT_RUN_DIR =~ m{[/\\]AgentScripts/?$}i) ? Path::Class::Dir->new(AGENT_RUN_DIR)->parent : Path::Class::Dir->new(AGENT_RUN_DIR);
 # Windows path of this install's root, the Cygwin root (C:\GSE\Agent for the default install).
@@ -388,6 +387,7 @@ sub agent_event_json
 	return JSON::PP->new->ascii->canonical->encode($event);
 }
 
+# Returns 1 when the event needs no more sending (the panel took it, or refused it for good), 0 to keep it queued.
 sub send_agent_event
 {
 	my ($event) = @_;
@@ -405,7 +405,15 @@ sub send_agent_event
 		'X-GSP-Agent-Signature' => $signature,
 		Content => $body
 	);
-	return ($response && $response->is_success) ? 1 : 0;
+	return 1 if($response && $response->is_success);
+	# HTTP 400: the panel refuses this event itself (a type or field it does not accept). Sending it
+	# again cannot help, so it is logged and dropped instead of staying in the queue for ever.
+	if($response && $response->code == 400)
+	{
+		logger "The panel refused agent event " . ($event->{event_type} // '') . ": " . $response->decoded_content;
+		return 1;
+	}
+	return 0;
 }
 
 sub append_agent_event_queue
@@ -472,108 +480,6 @@ sub queue_agent_event
 	}
 	append_agent_event_queue($event);
 	return 0;
-}
-
-sub agent_event_state_path
-{
-	my ($home_id) = @_;
-	$home_id =~ s/[^0-9]//g;
-	return Path::Class::File->new(AGENT_EVENTS_DIR, "state-$home_id.kv");
-}
-
-sub read_agent_event_state
-{
-	my ($home_id) = @_;
-	my %state;
-	my $file = agent_event_state_path($home_id);
-	return \%state unless(-e $file);
-	open(STATE, '<', $file) or return \%state;
-	while(my $line = <STATE>)
-	{
-		chomp($line);
-		next unless($line =~ /^([^=]+)=(.*)$/);
-		$state{$1} = $2;
-	}
-	close(STATE);
-	return \%state;
-}
-
-sub write_agent_event_state
-{
-	my ($home_id, $state) = @_;
-	mkpath(AGENT_EVENTS_DIR) unless(-d AGENT_EVENTS_DIR);
-	my $file = agent_event_state_path($home_id);
-	open(STATE, '>', $file) or return 0;
-	foreach my $key (sort keys %$state)
-	{
-		my $value = defined($state->{$key}) ? $state->{$key} : "";
-		$value =~ s/[\r\n]//g;
-		print STATE "$key=$value\n";
-	}
-	close(STATE);
-	return 1;
-}
-
-sub record_server_state_transition
-{
-	my ($status_info) = @_;
-	return unless(ref($status_info) eq 'HASH');
-	my $home_id = $status_info->{home_id};
-	return unless(defined($home_id) && $home_id =~ /^\d+$/);
-	my $previous = read_agent_event_state($home_id);
-	my $current_status = $status_info->{status} || "UNKNOWN";
-	my $previous_status = $previous->{status} || "";
-	my $now = time();
-	my ($hint_time, $hint) = read_status_hint($home_id);
-	my ($event_type, $severity);
-	if($hint eq "AUTORESTARTING" && !($previous->{autorestart_pending} || 0))
-	{
-		($event_type, $severity) = ("automatic_restart_started", "warning");
-		$previous->{autorestart_pending} = 1;
-	}
-	elsif(($previous->{autorestart_pending} || 0) && $current_status eq "ONLINE")
-	{
-		($event_type, $severity) = ("automatic_restart_succeeded", "info");
-		delete $previous->{autorestart_pending};
-	}
-	elsif(($previous->{autorestart_pending} || 0) && $current_status eq "UNRESPONSIVE")
-	{
-		($event_type, $severity) = ("automatic_restart_failed", "error");
-		delete $previous->{autorestart_pending};
-	}
-	elsif($previous_status eq "ONLINE" && $current_status eq "OFFLINE")
-	{
-		($event_type, $severity) = ($hint eq "STOPPING" || $hint eq "STOPPED") ? ("server_stop_confirmed", "info") : ("server_crash_detected", "warning");
-	}
-	elsif($previous_status ne "ONLINE" && $current_status eq "ONLINE")
-	{
-		($event_type, $severity) = ("server_start_confirmed", "info");
-	}
-	elsif($current_status eq "UNRESPONSIVE" && $previous_status ne "UNRESPONSIVE")
-	{
-		($event_type, $severity) = ("server_unresponsive", "warning");
-	}
-	elsif($current_status eq "WARNING" && $previous_status ne "WARNING")
-	{
-		$event_type = $status_info->{process_running} ? "server_process_found_without_port" : "server_port_found_without_managed_process";
-		$severity = "warning";
-	}
-	elsif(($previous_status eq "WARNING" || $previous_status eq "UNRESPONSIVE") && $current_status eq "ONLINE")
-	{
-		($event_type, $severity) = ("server_port_restored", "notice");
-	}
-	if($event_type)
-	{
-		my $last_sent = $previous->{"sent_$event_type"} || 0;
-		if($previous_status ne $current_status || ($now - $last_sent) > 900)
-		{
-			queue_agent_event($event_type, $severity, $status_info);
-			$previous->{"sent_$event_type"} = $now;
-		}
-	}
-	$previous->{status} = $current_status;
-	$previous->{updated_at} = $now;
-	write_agent_event_state($home_id, $previous);
 }
 
 # If for some reason the screenrc file doesn't exist, restore it from the backup copy
@@ -647,56 +553,9 @@ elsif ($clear_startups)
 	closedir(STARTUPDIR);
 }
 # If the directory already existed check if we need to start some games.
-elsif ($no_startups != 1)
-{
-	system('screen -wipe > /dev/null 2>&1');
-	# Loop through all the startup flags, and call universal startup
-	opendir(STARTUPDIR, GAME_STARTUP_DIR);
-	logger "Reading startup flags from " . GAME_STARTUP_DIR . "";
-	while (my $dirlist = readdir(STARTUPDIR))
-	{
-
-		# Skip . and .. plus runtime marker files that are not startup flags.
-		next if $dirlist =~ /^\./;
-		next if $dirlist =~ /^(?:status|pid)-/;
-		logger "Found $dirlist";
-		open(STARTFILE, '<', Path::Class::Dir->new(GAME_STARTUP_DIR, $dirlist))
-		  || logger "Error opening start flag $!";
-		while (<STARTFILE>)
-		{
-			my (
-				$home_id,   $home_path,   $server_exe,
-				$run_dir,   $startup_cmd, $server_port,
-				$server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log
-			   ) = split(',', $_);
-
-			if (is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) ==
-				1)
-			{
-				logger
-				  "This server ($server_exe on $server_ip : $server_port) is already running (ID: $home_id).";
-				next;
-			}
-
-			# Only restart servers whose saved status says they should be running.
-			my $want_running = 0;
-			if (open(my $stf, '<', Path::Class::File->new(GAME_STARTUP_DIR, "status-$home_id"))) {
-				my $stl = <$stf>;
-				close($stf);
-				$want_running = 1 if(defined $stl && $stl =~ /(RUNNING|STARTING)/);
-			}
-			if (!$want_running) { logger "Not restarting home $home_id: saved status is not RUNNING or STARTING."; next; }
-			logger "Starting server_exe $server_exe from home $home_path.";
-			universal_start_without_decrypt(
-										 $home_id,   $home_path,   $server_exe,
-										 $run_dir,   $startup_cmd, $server_port,
-										 $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log
-										   );
-		}
-		close(STARTFILE);
-	}
-	closedir(STARTUPDIR);
-}
+# Servers wanted RUNNING are started (or adopted, if their game is still up) by the game
+# monitor's first pass (gm_monitor_all). The old startup flags are not replayed: a stale flag
+# would start a server whose wanted state is STOPPED.
 
 # Create the pid file
 open(PID, '>', AGENT_PID_FILE)
@@ -1048,179 +907,6 @@ sub command_marker_is_present_without_decrypt
 	return find_windows_cmd_pids_by_command_marker_without_decrypt($marker) ? 1 : 0;
 }
 
-# Waits for serverStart.bat to set its watchdog console title, then returns the
-# actual long-lived cmd.exe PID that Stop must later terminate.
-sub wait_for_watchdog_cmd_pid_without_decrypt
-{
-	my ($management_home, $max_wait_seconds) = @_;
-	$max_wait_seconds = 15 unless(defined($max_wait_seconds) && $max_wait_seconds =~ /^[0-9]+$/ && $max_wait_seconds > 0);
-	my $watchdog_title = windows_lifecycle_title_without_decrypt($management_home, "watchdog");
-	for(my $i = 0; $i < $max_wait_seconds; $i++)
-	{
-		my @pids = find_windows_pids_by_window_title_without_decrypt($watchdog_title, "cmd.exe");
-		return $pids[0] if(@pids);
-		sleep 1;
-	}
-	return "";
-}
-
-# Confirms the named HOME screen exists and remains present for the post-launch
-# grace period. This is the authoritative Windows Start success invariant.
-sub wait_for_home_screen_survival_without_decrypt
-{
-	my ($home_id, $grace_seconds) = @_;
-	$grace_seconds = 3 unless(defined($grace_seconds) && $grace_seconds =~ /^[0-9]+$/ && $grace_seconds > 0);
-	for(my $i = 0; $i < $grace_seconds; $i++)
-	{
-		return 0 if(is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) != 1);
-		sleep 1;
-	}
-	return is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1 ? 1 : 0;
-}
-
-sub write_home_pid_file_without_decrypt
-{
-	my ($home_path, $pid_name, $pid) = @_;
-	return 0 unless(defined($home_path) && $home_path ne "" && defined($pid_name) && $pid_name =~ /^(?:watchdog|bot|game)\.pid$/);
-	return 0 unless(defined($pid) && $pid =~ /^\d+$/);
-	my $pid_file = Path::Class::File->new($home_path, $pid_name);
-	if(open(my $PIDFILE, '>', $pid_file))
-	{
-		print {$PIDFILE} "$pid\n";
-		close($PIDFILE);
-		return 1;
-	}
-	logger "Unable to write $pid_name in $home_path: $!";
-	return 0;
-}
-
-sub create_bot_screen_cmd
-{
-	my ($screen_id, $management_home) = @_;
-	my ($bot_dir, $bot_exe, $bot_args) = ('', '', '');
-	foreach my $bot_file ("$management_home/_alsoRun.cmd", "$management_home/_alsorun.cmd")
-	{
-		next unless(-e $bot_file);
-		open(my $bf, '<', $bot_file) or next;
-		while(my $bl = <$bf>)
-		{
-			$bl =~ s/[\r\n]+$//;
-			$bot_dir  = $1 if($bl =~ /^workdir=(.*)$/);
-			$bot_exe  = $1 if($bl =~ /^executable=(.*)$/);
-			$bot_args = $1 if($bl =~ /^arguments=(.*)$/);
-		}
-		close($bf);
-		last;
-	}
-	return '' if($bot_dir eq '' || $bot_exe eq '');
-	my $mgmt_win = clean(`cygpath -wa "$management_home"`);
-	chomp($mgmt_win);
-	return '' if($mgmt_win eq '');
-	my $bot_dir_win = ($bot_dir =~ /^[A-Za-z]:/) ? $bot_dir : $mgmt_win . '\\' . $bot_dir;
-	my @b = (
-		'@echo off',
-		'REM Bot loop. Restarts the bot if it stops. Stops when status.stopped appears.',
-		':BOT_LOOP',
-		"if exist \"$mgmt_win\\status.stopped\" exit /b 0",
-		"cd /d \"$bot_dir_win\"",
-		"\"$bot_exe\" $bot_args",
-		'ping -n 11 127.0.0.1 >nul',
-		'goto BOT_LOOP',
-	);
-	open(my $bo, '>', "$management_home/botStart.bat") or return '';
-	print $bo join("\r\n", @b) . "\r\n";
-	close($bo);
-	return sprintf('screen -d -m -t "%1$s_bot" -c ' . SCREENRC_FILE . ' -S %1$s_bot /cygdrive/c/Windows/System32/cmd.exe /c "%2$s\\botStart.bat"', $screen_id, $mgmt_win);
-}
-
-sub create_screen_cmd_loop
-{
-	my ($screen_id, $management_home, $game_file, $game_args, $game_workdir, $game_port, $priority_class, $affinity_mask, $envVars) = @_;
-	my $server_start_batfile = Path::Class::File->new($management_home, 'serverStart.bat');
-	$game_file    = replace_Env_Vars($screen_id, '', '', $game_file);
-	$game_args    = replace_Env_Vars($screen_id, '', '', $game_args);
-	$game_workdir = replace_Env_Vars($screen_id, '', '', $game_workdir);
-
-	my $management_win = clean(`cygpath -wa "$management_home"`);
-	chomp($management_win);
-	if($management_win eq '')
-	{
-		logger "Unable to resolve Windows path for $management_home (cygpath returned nothing).";
-		return '';
-	}
-	my $server_start_batfile_windows = $management_win . '\\serverStart.bat';
-
-	# Optional bot, from the settings written when bot content was installed.
-	my ($bot_dir, $bot_exe, $bot_args) = ('', '', '');
-	foreach my $bot_file ("$management_home/_alsoRun.cmd", "$management_home/_alsorun.cmd")
-	{
-		next unless(-e $bot_file);
-		open(my $bf, '<', $bot_file) or next;
-		while(my $bl = <$bf>)
-		{
-			$bl =~ s/[\r\n]+$//;
-			$bot_dir  = $1 if($bl =~ /^workdir=(.*)$/);
-			$bot_exe  = $1 if($bl =~ /^executable=(.*)$/);
-			$bot_args = $1 if($bl =~ /^arguments=(.*)$/);
-		}
-		close($bf);
-		last;
-	}
-	my $has_bot = 0; # bot runs in its own screen session
-	my $bot_dir_win = !$has_bot ? '' : (($bot_dir =~ /^[A-Za-z]:/) ? $bot_dir : $management_win . '\\' . $bot_dir);
-	my $bot_exe_win = !$has_bot ? '' : $bot_dir_win . '\\' . $bot_exe;
-
-	# Game paths come from the panel in Cygwin form (/home/...); the script needs Windows form (C:\...).
-	my $to_win = sub { my ($p) = @_; return $p unless(defined $p && $p =~ m{[/\\]home[/\\]gameserver[/\\]\d+(?:[/\\](.*))?$}); my $rel = defined($1) ? $1 : ''; $rel =~ s{/}{\\}g; return $management_win . $rel; };
-	# The agent decides where the game files are. The panel's paths are ignored; only the executable name is used.
-	my $exe_base = defined($game_file) ? $game_file : '';
-	$exe_base =~ s{.*[\\/]}{};
-	$game_workdir = $management_win . '\gamefiles';
-	$game_file = $game_workdir . '\\' . $exe_base;
-	my $mg = $management_win;
-	my @b;
-	push @b, '@echo off';
-	push @b, 'REM GSE game server start script. Written by the agent.';
-	push @b, 'REM It starts the game and bot if they are not running, and checks again every 10 seconds.';
-	push @b, 'REM To stop the server, create the file status.stopped in this folder.';
-	push @b, 'setlocal EnableDelayedExpansion';
-	push @b, "cd /d \"$game_workdir\"";
-	push @b, ':TOP';
-	push @b, "if exist \"$mg\\status.stopped\" goto STOP";
-	push @b, 'set "GAME_PID="';
-	push @b, "if exist \"$mg\\game.pid\" set /p GAME_PID=<\"$mg\\game.pid\"";
-	push @b, 'set "GAME_RUNNING=0"';
-	push @b, 'if defined GAME_PID tasklist /FI "PID eq !GAME_PID!" | findstr "!GAME_PID!" >nul 2>&1 && set "GAME_RUNNING=1"';
-	push @b, 'if "!GAME_RUNNING!"=="0" (';
-	push @b, "  > \"$mg\\game.pid\" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"\$p = Start-Process -FilePath '$game_file' -ArgumentList '$game_args' -WorkingDirectory '$game_workdir' -PassThru; \$p.Id\"";
-	push @b, ')';
-	if($has_bot)
-	{
-		push @b, 'set "BOT_PID="';
-		push @b, "if exist \"$mg\\bot.pid\" set /p BOT_PID=<\"$mg\\bot.pid\"";
-		push @b, 'set "BOT_RUNNING=0"';
-		push @b, 'if defined BOT_PID tasklist /FI "PID eq !BOT_PID!" | findstr "!BOT_PID!" >nul 2>&1 && set "BOT_RUNNING=1"';
-		push @b, 'if "!BOT_RUNNING!"=="0" (';
-		push @b, "  > \"$mg\\bot.pid\" powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"\$p = Start-Process -FilePath '$bot_exe_win' -ArgumentList '$bot_args' -WorkingDirectory '$bot_dir_win' -PassThru; \$p.Id\"";
-		push @b, ')';
-	}
-	push @b, 'ping -n 11 127.0.0.1 >nul';
-	push @b, 'goto TOP';
-	push @b, ':STOP';
-	push @b, 'if exist "' . $mg . '\\game.pid" for /f %%p in ("' . $mg . '\\game.pid") do taskkill /F /T /PID %%p >nul 2>&1';
-	push @b, 'if exist "' . $mg . '\\bot.pid" for /f %%p in ("' . $mg . '\\bot.pid") do taskkill /F /T /PID %%p >nul 2>&1';
-	push @b, 'exit /b 0';
-
-	open(my $sb, '>', $server_start_batfile) or do { logger "Unable to create $server_start_batfile: $!"; return ''; };
-	print $sb join("\r\n", @b) . "\r\n";
-	close($sb);
-	chmod 0755, $server_start_batfile;
-
-	return
-	  sprintf('screen -d -m -t "%1$s" -c ' . SCREENRC_FILE . ' -S %1$s /cygdrive/c/Windows/System32/cmd.exe /c "%2$s"',
-			  $screen_id, $server_start_batfile_windows);
-}
-
 sub game_content_dir {
 	my ($home_path) = @_;
 	my $new = "$home_path/_game_content";
@@ -1337,8 +1023,8 @@ sub lifecycle_path_is_inside_without_decrypt
 	return index($child_norm, "$parent_norm/") == 0 ? 1 : 0;
 }
 
-# Resolves management_home/<game_key> and refuses keys that escape the home,
-# including existing symlinked payload roots that point elsewhere.
+# Resolves the game root, management_home/gamefiles, after checking the game key. Refuses a game root
+# that escapes the home, including an existing symlinked gamefiles folder that points elsewhere.
 sub resolve_game_payload_root_without_decrypt
 {
 	my ($management_home, $game_key) = @_;
@@ -1354,35 +1040,6 @@ sub resolve_game_payload_root_without_decrypt
 	$candidate_compare = File::Spec->canonpath($candidate) unless(defined($candidate_compare) && $candidate_compare ne "");
 	return (undef, "game_key escapes management_home") unless(lifecycle_path_is_inside_without_decrypt($management_abs, $candidate_compare));
 
-	return ($candidate, "");
-}
-
-# Resolves a relative payload path beneath game_root while rejecting traversal,
-# absolute paths, drive prefixes, and control characters.
-sub resolve_game_payload_child_path_without_decrypt
-{
-	my ($game_root, @parts) = @_;
-	return (undef, "game_root is required") unless(defined($game_root) && $game_root ne "");
-	my @safe_parts;
-	foreach my $part (@parts)
-	{
-		next unless(defined($part) && $part ne "");
-		return (undef, "payload path must be relative") if(File::Spec->file_name_is_absolute($part) || $part =~ /^[A-Za-z]:/);
-		return (undef, "payload path must not contain control characters") if($part =~ /[\x00-\x1f\x7f]/);
-		foreach my $segment (split(/[\\\/]+/, $part))
-		{
-			next if($segment eq "" || $segment eq ".");
-			return (undef, "payload path must not contain traversal") if($segment eq "..");
-			push(@safe_parts, $segment);
-		}
-	}
-
-	my $candidate = File::Spec->catfile($game_root, @safe_parts);
-	my $root_abs = -e $game_root ? abs_path($game_root) : File::Spec->rel2abs($game_root);
-	my $candidate_compare = -e $candidate ? abs_path($candidate) : File::Spec->rel2abs($candidate);
-	$root_abs = File::Spec->canonpath($game_root) unless(defined($root_abs) && $root_abs ne "");
-	$candidate_compare = File::Spec->canonpath($candidate) unless(defined($candidate_compare) && $candidate_compare ne "");
-	return (undef, "payload path escapes game_root") unless(lifecycle_path_is_inside_without_decrypt($root_abs, $candidate_compare));
 	return ($candidate, "");
 }
 
@@ -1745,6 +1402,7 @@ sub gm {
 		kill_pid        => \&GameManagerWin::kill_pid,
 		launch          => sub { my ($cmd, $wd, $opt) = @_; return GameManagerWin::launch($cmd, $wd, $opt); },
 		log             => sub { logger($_[0]); },
+		report_event    => \&queue_agent_event,   # state changes go to the panel as agent events
 		startup_timeout => 300,   # 5 minutes from launch; a server's start_timeout overrides it
 		restart_limit   => 5,
 		restart_window  => 1800,
@@ -1808,32 +1466,6 @@ sub get_status_hint_path
 	return Path::Class::File->new(GAME_STARTUP_DIR, "status-$home_id");
 }
 
-sub write_status_hint
-{
-	my ($home_id, $state) = @_;
-	my $hint_file = get_status_hint_path($home_id);
-	if(open(STATUSHINT, '>', $hint_file))
-	{
-		print STATUSHINT time() . "," . $state;
-		close(STATUSHINT);
-	}
-}
-
-sub read_status_hint
-{
-	my ($home_id) = @_;
-	my $hint_file = get_status_hint_path($home_id);
-	return (0, "") unless(-e $hint_file);
-	open(STATUSHINT, '<', $hint_file) or return (0, "");
-	my $line = <STATUSHINT>;
-	close(STATUSHINT);
-	chomp($line);
-	my ($timestamp, $state) = split(/,/, $line, 2);
-	$timestamp = 0 unless(defined($timestamp) && $timestamp =~ /^\d+$/);
-	$state = "" unless(defined($state));
-	return ($timestamp, $state);
-}
-
 # Desired state is home-local intent only. It never proves that a process or
 # port is alive; process checks below must provide actual runtime evidence.
 sub get_desired_state_file_without_decrypt
@@ -1885,25 +1517,6 @@ sub get_pid_metadata_path
 	return Path::Class::File->new(SERVER_RUNTIME_DIR, "pid-$home_id.kv");
 }
 
-sub write_pid_metadata
-{
-	my ($home_id, $values) = @_;
-	return 0 unless(ref($values) eq 'HASH');
-	my $file = get_pid_metadata_path($home_id);
-	if(open(PIDMETA, '>', $file))
-	{
-		foreach my $key (sort keys %$values)
-		{
-			my $value = defined($values->{$key}) ? $values->{$key} : "";
-			$value =~ s/[\r\n]//g;
-			print PIDMETA "$key=$value\n";
-		}
-		close(PIDMETA);
-		return 1;
-	}
-	return 0;
-}
-
 sub read_pid_metadata
 {
 	my ($home_id) = @_;
@@ -1936,13 +1549,6 @@ sub is_pid_alive_without_decrypt
 	return 0 unless(defined($pid) && $pid =~ /^\d+$/ && $pid > 0);
 	my $retval = system(qq!tasklist /FI "PID eq ${pid}" /NH 2>/dev/null | findstr /R /C:"[ ]${pid}[ ]" >/dev/null 2>&1!);
 	return $retval == 0 ? 1 : 0;
-}
-
-sub find_process_pid_by_port_without_decrypt
-{
-	my ($port, $protocol) = @_;
-	my @owners = collect_port_owners_without_decrypt($port, $protocol);
-	return @owners ? $owners[0]->{pid} : "";
 }
 
 # Returns TCP and UDP owner PIDs for an assigned port without deciding whether
@@ -2424,15 +2030,6 @@ sub lifecycle_hard_stop_without_decrypt
 	return {success => 0, status => "cleanup_failed", message => "Lifecycle hard stop could not verify that all screen, process, and port evidence is gone.", home_id => $home_id, ip => $server_ip || "", port => $server_port, kill_results => \@kill_results, attempted_pids => [map { $_->{pid} || "" } @kill_results], remaining_pids => \@remaining};
 }
 
-sub get_screen_pid_without_decrypt
-{
-	my ($home_id) = @_;
-	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-	my $screen_line = `screen -list | grep $screen_id`;
-	return $1 if($screen_line =~ /([0-9]+)\.$screen_id/);
-	return "";
-}
-
 sub server_status_without_decrypt
 {
 	my ($home_id, $server_ip, $server_port, $query_port, $rcon_port, $startup_timeout, $state_hint) = @_;
@@ -2456,332 +2053,22 @@ sub universal_start_without_decrypt
 		$server_port, $server_ip, $cpu,	$nice, $preStart, $envVars, $game_key, $console_log
 	   ) = @_;
 	my $management_home = $home_path;
+	my $mgmt_win = clean(`cygpath -wa "$management_home"`); chomp($mgmt_win);
+	# cygpath prints nothing when it cannot run (a service PATH without the Cygwin bin folder).
+	# A start with an empty folder would launch "\gamefiles\<exe>", so it is refused.
+	if($mgmt_win eq "")
 	{
-		my $mgmt_win = clean(`cygpath -wa "$management_home"`); chomp($mgmt_win);
-		my $exe_base = defined($server_exe) ? $server_exe : "";
-		$exe_base =~ s{.*[\\/]}{};
-		$GM_WINDOW{$home_id} = time();
-		# Fix permissions before the watchdog launches the game (see take_ownership).
-		take_ownership($management_home);
-		my $gm_result = gm()->start($home_id, command => "\"$mgmt_win\\gamefiles\\$exe_base\" $startup_cmd", workdir => "$mgmt_win\\gamefiles", port => $server_port);
-		logger "Start for HOME ID:$home_id returned " . ($gm_result->{ok} ? "started" : "not started: $gm_result->{reason}") . ".";
-		return $gm_result->{ok} ? 1 : -14;
-	}
-
-	if (!-e $management_home)
-	{
-		logger "Can't find server management home [ $management_home ].";
+		logger "Cannot convert the server folder [ $management_home ] to a Windows path (cygpath gave nothing); start refused.";
 		return -10;
 	}
-
-	my ($game_root, $game_key_error) = resolve_game_payload_root_without_decrypt($management_home, $game_key);
-	if(!defined($game_root) || $game_root eq "")
-	{
-		logger "Invalid game payload root for HOME ID:$home_id: $game_key_error.";
-		return -15;
-	}
-	if(!-d $game_root)
-	{
-		logger "Can't find game payload root [ $game_root ]. Existing homes must be manually rearranged under the validated game_key directory.";
-		return -10;
-	}
-
-	if(is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1)
-	{
-		logger "Start requested for HOME ID:$home_id while screen " . create_screen_id(SCREEN_TYPE_HOME, $home_id) . " is already running; no new serverStart.bat launch will be attempted.";
-		return 1;
-	}
-
-	# Watchdog mode: the watchdog owns stop and cleanup, so the screen-era hard-stop preflight is skipped.
-	my $preflight = WATCHDOG_MODE ? { success => 1 } : lifecycle_hard_stop_without_decrypt($home_id, $server_ip, $server_port, $management_home, {
-		remove_startup => 0,
-		clean_content => 1,
-		operation => "start_preflight"
-	});
-	if(!$preflight->{success})
-	{
-		logger "Start preflight failed for HOME ID:$home_id $server_ip:$server_port: " . ($preflight->{message} || "unknown cleanup failure");
-		return -14;
-	}
-
-	if(is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1)
-	{
-		logger "Start generation skipped for HOME ID:$home_id because screen " . create_screen_id(SCREEN_TYPE_HOME, $home_id) . " appeared after preflight.";
-		return 1;
-	}
-
-	# Some games require that the launch process starts in the executable directory.
-	# $run_dir is "game_key/exe_location" relative to $management_home (set by the
-	# Panel as game_key . "/" . exe_location, and persisted verbatim in the startup
-	# flag files replayed above) - it already includes the game_key segment that
-	# $game_root also carries, so it must be resolved against $management_home, not
-	# $game_root. Joining against $game_root here double-prepended game_key and
-	# pointed at a run directory that can never exist, failing every start with
-	# "Invalid or missing game run directory" (confirmed live: a fresh home with no
-	# exe_location configured resolved to game_root/game_key instead of game_root).
-	my $run_rel = defined($run_dir) ? $run_dir : "";
-	if (defined($game_key) && $game_key ne "" && $run_rel =~ m{^\Q$game_key\E(?:[\\/]|\z)}) { $run_rel =~ s{^\Q$game_key\E[\\/]?}{}; }
-	my ($game_binary_dir, $run_dir_error) = resolve_game_payload_child_path_without_decrypt($game_root, $run_rel);
-	if(!defined($game_binary_dir) || $game_binary_dir eq "" || !-d $game_binary_dir)
-	{
-		logger "Invalid or missing game run directory for HOME ID:$home_id: " . ($run_dir_error || $game_binary_dir || "");
-		return -12;
-	}
-	if (!chdir $game_binary_dir)
-	{
-		logger "Could not change to server binary directory $game_binary_dir.";
-		return -12;
-	}
-
-	my ($game_executable_path, $server_exe_error) = resolve_game_payload_child_path_without_decrypt($game_binary_dir, $server_exe);
-	if(!defined($game_executable_path) || $game_executable_path eq "")
-	{
-		logger "Invalid game executable path for HOME ID:$home_id: $server_exe_error.";
-		return -12;
-	}
-	if (!-x $game_executable_path)
-	{
-		if (!chmod 0755, $game_executable_path)
-		{
-			logger "The $game_executable_path file is not executable.";
-			return -13;
-		}
-	}
-
-	if(defined $preStart && $preStart ne ""){
-		# Get it in the format that the startup file can use
-		$preStart = startup_comma_format_to_multiline($preStart);
-	}else{
-		$preStart = "";
-	}
-
-	if(defined $envVars && $envVars ne ""){
-		# Get it in the format that the startup file can use
-		$envVars = startup_comma_format_to_multiline($envVars);
-
-		# Replace variables in the envvars if they exist
-		my @prestartenvvars = split /[\r\n]+/, $envVars;
-		my $envVarStr = "";
-		foreach my $line (@prestartenvvars) {
-			$line = replace_Env_Vars("", $home_id, $game_root, $line, $game_key, $management_home);
-			if($line ne ""){
-				logger "Configuring environment variable: $line";
-				$envVarStr .= "$line\r\n";
-			}
-		}
-
-		if(defined $envVarStr && $envVarStr ne ""){
-			$envVars = $envVarStr;
-		}
-	}else{
-		$envVars = "";
-	}
-
-	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-	prepare_server_content_runtime_without_decrypt($management_home);
-
-	# Replace any GSP variables
-	$startup_cmd = replace_Env_Vars($screen_id, $home_id, $game_root, $startup_cmd, $game_key, $management_home);
-	if(WATCHDOG_MODE)
-	{
-		my $exe_name = defined($server_exe) ? $server_exe : "";
-		$exe_name =~ s{.*[\\/]}{};
-		my $win_game = defined($game_root) ? $game_root : "";
-		$win_game =~ s{^/cygdrive/([A-Za-z])}{uc($1).":"}e;
-		$win_game =~ s{/}{\\}g;
-		my $body = "cd /d \"$win_game\"\r\n";
-		if ($exe_name ne "" && index(lc($startup_cmd), lc($exe_name)) < 0) { $body .= "\"$exe_name\" $startup_cmd"; } else { $body .= $startup_cmd; }
-		unlink("$management_home/status.stopped") if(-e "$management_home/status.stopped");
-		my $screen_cmd = create_screen_cmd_loop(create_screen_id(SCREEN_TYPE_HOME, $home_id), $management_home, $win_game . "\\" . $exe_name, $startup_cmd, $win_game, $server_port, "", "", "");
-		return -14 unless($screen_cmd);
-		my $mgmt_w = $management_home;
-		$mgmt_w =~ s{^/cygdrive/([A-Za-z])}{uc($1).":"}e;
-		$mgmt_w =~ s{/}{\\}g;
-		# Record what to restart after a reboot (read by the boot loop below).
-		if (defined $server_ip && defined $server_port) {
-			if (open(my $rf, '>', Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port"))) {
-				print $rf join(',', $home_id, $management_home, $server_exe, $run_dir, $startup_cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log) . "\n";
-				close($rf);
-			}
-		}
-		my $screen_rc = system("$screen_cmd </dev/null >/dev/null 2>&1"); logger "Watchdog screen launch for HOME ID:$home_id returned $screen_rc."; write_status_hint($home_id, "STARTING");
-		my $bot_screen = create_bot_screen_cmd(create_screen_id(SCREEN_TYPE_HOME, $home_id), $management_home);
-		my $bot_rc = system("$bot_screen </dev/null >/dev/null 2>&1") if($bot_screen ne ''); logger "Bot screen launch for HOME ID:$home_id returned " . (defined $bot_rc ? $bot_rc : "skipped") . ".";
-		return 1;
-	}
-
-	my $priority_class = "";
-	if($nice ne "NA")
-	{
-		if( $nice <= 19 and $nice >= 11 )
-		{
-			$priority_class = "Idle";
-		}
-		elsif( $nice <= 10 and $nice >= 1 )
-		{
-			$priority_class = "BelowNormal";
-		}
-		elsif( $nice == 0 )
-		{
-			$priority_class = "Normal";
-		}
-		elsif( $nice <= -1 and $nice >= -8  )
-		{
-			$priority_class = "AboveNormal";
-		}
-		elsif( $nice <= -9 and $nice >= -18 )
-		{
-			$priority_class = "High";
-		}
-		elsif( $nice == -19 )
-		{
-			$priority_class = "RealTime";
-		}
-	}
-
-	my $affinity_mask = "";
-	if($cpu ne "NA" and $cpu ne "" )
-	{
-		$affinity_mask = $cpu;
-	}
-
-	my $run_before_start;
-
-	my $win_game_binary_dir = clean(`cygpath -wa "$game_binary_dir"`);
-	chomp $win_game_binary_dir;
-	my $win_game_executable_path = clean(`cygpath -wa "$game_executable_path"`);
-	chomp $win_game_executable_path;
-
-	# Create the startup string.
-	my ($file_extension) = $server_exe =~ /(\.[^.]+)$/;
-
-	my $cli_bin;
-
-	# Create bash file to respawn process if it crashes or exits without user interaction
-	# If a user stops the server, the process will not respawn
-
-	if($file_extension eq ".jar")
-	{
-		$cli_bin = create_screen_cmd_loop($screen_id, $management_home, "cmd.exe", "/C $startup_cmd", $win_game_binary_dir, $server_port, $priority_class, $affinity_mask, $envVars);
-	}
-	elsif(($file_extension eq ".sh")||($file_extension eq ".bash"))
-	{
-		# There is no software made for windows that uses bash by default,
-		# but it can be a good way to improve the server startup. To be able to use
-		# sh/bash scripts as server executable I added this piece to the agent:
-		$cli_bin = create_screen_cmd_loop($screen_id, $management_home, "cmd.exe", "/C bash $game_executable_path $startup_cmd", $win_game_binary_dir, $server_port, $priority_class, $affinity_mask, $envVars);
-	}
-	else
-	{
-		$cli_bin = create_screen_cmd_loop($screen_id, $management_home, $win_game_executable_path, "$startup_cmd", $win_game_binary_dir, $server_port, $priority_class, $affinity_mask, $envVars);
-	}
-
-	if(!defined($cli_bin) || $cli_bin eq "")
-	{
-		logger "Unable to generate serverStart.bat for HOME ID:$home_id.";
-		return -14;
-	}
-
-	$management_home =~ s/\\/\//g;
-	$game_root =~ s/\\/\//g;
-
-	my $log_file = Path::Class::File->new(SCREEN_LOGS_DIR, "screenlog.$screen_id");
-	backup_home_log( $home_id, $log_file, $game_root . "/" . $console_log );
-
-	my $clean_cli_bin = $cli_bin;
-	$clean_cli_bin =~ s/\\\\/\\/g;
-	logger
-	  "Startup command [ $clean_cli_bin ] will be executed in dir $game_binary_dir.";
-
-	# Fix permissions
-	my $ownerShipResults = take_ownership($management_home);
-
-	# Run before start script from the management home while targeting game_root.
-	$run_before_start = run_before_start_commands($home_id, $management_home, $game_root, $preStart, $envVars, $game_key);
-
-	if(is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1)
-	{
-		logger "Start launch skipped for HOME ID:$home_id because screen " . create_screen_id(SCREEN_TYPE_HOME, $home_id) . " appeared before launch.";
-		return 1;
-	}
-
-	if(!set_desired_state_without_decrypt($management_home, "running"))
-	{
-		logger "Unable to set desired lifecycle state to running for HOME ID:$home_id.";
-		return -14;
-	}
-	system($cli_bin);
-	my $screen_survived = wait_for_home_screen_survival_without_decrypt($home_id, 3);
-	if(!$screen_survived)
-	{
-		logger "Unable to verify named screen " . create_screen_id(SCREEN_TYPE_HOME, $home_id) . " after launch for HOME ID:$home_id.";
-		lifecycle_hard_stop_without_decrypt($home_id, $server_ip, $server_port, $management_home, {
-			remove_startup => 0,
-			clean_content => 1,
-			operation => "screen_launch_failed"
-		});
-		return -14;
-	}
-	my $screen_pid = get_screen_pid_without_decrypt($home_id);
-	my $watchdog_pid = wait_for_watchdog_cmd_pid_without_decrypt($management_home, 2);
-	if($watchdog_pid eq "")
-	{
-		logger "Watchdog cmd.exe PID title " . windows_lifecycle_title_without_decrypt($management_home, "watchdog") . " is not visible for HOME ID:$home_id; continuing because the named screen session is alive.";
-	}
-	write_home_pid_file_without_decrypt($management_home, "watchdog.pid", $watchdog_pid) if($watchdog_pid ne "");
-	my $game_pid = find_process_pid_by_port_without_decrypt($server_port, "any");
-	write_pid_metadata($home_id, {
-		screen_pid => $screen_pid,
-		windows_pid => $watchdog_pid,
-		game_pid => $game_pid,
-		ip => $server_ip,
-		port => $server_port
-	});
-	queue_agent_event("server_process_started", "info", {
-		home_id => $home_id,
-		management_home_path => $management_home,
-		game_home_path => $game_root,
-			ip => $server_ip,
-			game_port => $server_port,
-			screen_session_name => $screen_id,
-			tracked_pid => $watchdog_pid ne "" ? $watchdog_pid : $screen_pid,
-			detected_process_pid => $game_pid,
-			actual_process_state => "starting",
-			actual_session_state => "present",
-			actual_port_state => "pending_validation",
-		message => "Server process start command completed and the named screen survived launch; status polling will confirm port readiness."
-	});
-
-	if(defined $preStart && $preStart ne ""){
-		# Get it in the format that the startup file can use
-		$preStart = multiline_to_startup_comma_format($preStart);
-	}else{
-		$preStart = "";
-	}
-
-	if(defined $envVars && $envVars ne ""){
-		# Get it in the format that the startup file can use
-		$envVars = multiline_to_startup_comma_format($envVars);
-	}else{
-		$envVars = "";
-	}
-
-	# Create startup file for the server.
-	my $startup_file =
-	  Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port");
-
-	if (open(STARTUP, '>', $startup_file))
-	{
-		print STARTUP
-		  "$home_id,$management_home,$server_exe,$run_dir,$startup_cmd,$server_port,$server_ip,$cpu,$nice,$preStart,$envVars,$game_key,$console_log";
-		logger "Created startup flag for $server_ip-$server_port";
-		close(STARTUP);
-	}
-	else
-	{
-		logger "Cannot create file in " . $startup_file . " : $!";
-	}
-	return 1;
+	my $exe_base = defined($server_exe) ? $server_exe : "";
+	$exe_base =~ s{.*[\\/]}{};
+	$GM_WINDOW{$home_id} = time();
+	# Fix permissions before the game manager launches the game (see take_ownership).
+	take_ownership($management_home);
+	my $gm_result = gm()->start($home_id, command => "\"$mgmt_win\\gamefiles\\$exe_base\" $startup_cmd", workdir => "$mgmt_win\\gamefiles", port => $server_port);
+	logger "Start for HOME ID:$home_id returned " . ($gm_result->{ok} ? "started" : "not started: $gm_result->{reason}") . ".";
+	return $gm_result->{ok} ? 1 : -14;
 }
 
 # Returns the number of CPUs available.
@@ -3147,16 +2434,20 @@ sub stop_server_without_decrypt
 		$control_password, $control_type, $home_path) = @_;
 	logger "Stop request received for HOME ID:$home_id.";
 	$GM_WINDOW{$home_id} = time();
-	gm()->stop($home_id);
-	return 0;
-
-	# 1. Tell the watchdog and bot to exit.
+	# The game manager reports the stop (or a port still in use) to the panel as an agent event.
+	my $stop = gm()->stop($home_id);
+	return 0 if($stop->{ok});
+	logger "Server $server_ip:$server_port could not be fully stopped: " . ($stop->{reason} || "port $server_port still in use");
+	return 1;
 }
 
+# Checks for up to a minute that the named screen, the tracked PIDs, the port owners and the BOT are gone.
+# Returns 0 when everything is gone, 1 when something survived. The stop itself is reported to the panel
+# by the game manager (and by Force Stop), so this sends no event.
 sub verify_runtime_stop_complete_without_decrypt
 {
 	my ($home_id, $server_ip, $server_port, $home_path) = @_;
-	for(my $i = 0; $i < 30; $i++)
+	for(my $i = 0; $i <= 30; $i++)
 	{
 		my $session_running = is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1 ? 1 : 0;
 		my @running_pids = grep { is_pid_alive_without_decrypt($_) } tracked_lifecycle_pids_without_decrypt($home_id, $home_path);
@@ -3166,52 +2457,12 @@ sub verify_runtime_stop_complete_without_decrypt
 		my @bot_pids = grep { is_pid_alive_without_decrypt($_) } find_windows_pids_for_also_run_without_decrypt($home_path);
 		if(!$session_running && !@running_pids && !@port_owners && !$bot_title_running && !$bot_marker_running && !@bot_pids)
 		{
-			queue_agent_event("server_stop_confirmed", "info", {
-				home_id => $home_id,
-				ip => $server_ip,
-				game_port => $server_port,
-				tracked_pid => "",
-				actual_process_state => "stopped",
-				actual_session_state => "stopped",
-				actual_port_state => "closed",
-				message => "Server stop confirmed after process, session, and port validation."
-			});
 			return 0;
 		}
-		sleep 2;
+		sleep 2 if($i < 30);
 	}
-	my $session_running = is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1 ? 1 : 0;
-	my @running_pids = grep { is_pid_alive_without_decrypt($_) } tracked_lifecycle_pids_without_decrypt($home_id, $home_path);
-	my @port_owners = collect_port_owners_without_decrypt($server_port, "any");
-	my $bot_title_running = window_title_is_present_without_decrypt(windows_lifecycle_title_without_decrypt($home_path, "bot"));
-	my $bot_marker_running = command_marker_is_present_without_decrypt(windows_lifecycle_bot_marker_without_decrypt($home_path));
-	my @bot_pids = grep { is_pid_alive_without_decrypt($_) } find_windows_pids_for_also_run_without_decrypt($home_path);
-	if($session_running || @running_pids || @port_owners || $bot_title_running || $bot_marker_running || @bot_pids)
-	{
-		logger "Server $server_ip:$server_port still has screen, process, BOT marker/process/title, or port evidence after stop escalation.";
-		queue_agent_event("server_unresponsive", "error", {
-			home_id => $home_id,
-			ip => $server_ip,
-			game_port => $server_port,
-			tracked_pid => join(',', @running_pids, @bot_pids),
-			actual_process_state => (@running_pids || $bot_title_running || $bot_marker_running || @bot_pids) ? "running" : "stopped",
-			actual_session_state => $session_running ? "running" : "stopped",
-			actual_port_state => @port_owners ? "listening" : "closed",
-			message => "Server remained active after stop escalation; verify watchdog PID, BOT marker/process identity, and configured game port."
-		});
-		return 1;
-	}
-	queue_agent_event("server_stop_confirmed", "info", {
-		home_id => $home_id,
-		ip => $server_ip,
-		game_port => $server_port,
-		tracked_pid => "",
-		actual_process_state => "stopped",
-		actual_session_state => "stopped",
-		actual_port_state => "closed",
-		message => "Server stop confirmed after escalation."
-	});
-	return 0;
+	logger "Server $server_ip:$server_port still has screen, process, BOT marker/process/title, or port evidence after stop escalation.";
+	return 1;
 }
 
 sub force_stop_server
@@ -3692,69 +2943,6 @@ sub start_file_download
 		logger "Download process for $download_file_path has pid number $pid.";
 		return "$pid";
 	}
-}
-
-sub run_before_start_commands
-{
-	#return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($server_id, $management_home, $game_root, $beforestartcmd, $envVars, $game_key) = @_;
-	$game_root = $management_home unless(defined($game_root) && $game_root ne "");
-
-	if ($management_home ne "" && $server_id ne ""){
-		my $windows_management_home = clean(`cygpath -wa "$management_home"`);
-		my $windows_game_root = clean(`cygpath -wa "$game_root"`);
-
-		# Run any prestart scripts
-		if (defined $beforestartcmd && $beforestartcmd ne "")
-		{
-			logger "Running pre-start XML commands before starting server ID $server_id with management home $management_home and game root $game_root.";
-			my @prestartcmdlines = split /[\r\n]+/, $beforestartcmd;
-			my $prestartcmdfile = $windows_management_home . '\_prestart.bat';
-			open  FILE, '>', $prestartcmdfile;
-			print FILE "cd \"$windows_game_root\"\r\n";
-			foreach my $line (@prestartcmdlines) {
-				$line = replace_Env_Vars("", $server_id, $game_root, $line, $game_key, $management_home);
-				print FILE "$line\r\n";
-			}
-			print FILE "exit\r\n";
-			close FILE;
-			chmod 0755, $prestartcmdfile;
-			system("cmd /Q /C start /wait \"$prestartcmdfile\"");
-			system("cmd /Q /C del \"$prestartcmdfile\"");
-		}
-
-
-		# Set and export any environment variables for game server developers unwilling to properly learn Linux
-		if (defined $envVars && $envVars ne ""){
-			my @prestartenvvars = split /[\r\n]+/, $envVars;
-			foreach my $line (@prestartenvvars) {
-				$line = replace_Env_Vars("", $server_id, $game_root, $line, $game_key, $management_home);
-				if($line ne ""){
-					logger "Configuring environment variable: $line";
-					system($line);
-				}
-			}
-		}
-
-	}else{
-		return -2;
-	}
-
-	return 1;
-}
-
-sub multiline_to_startup_comma_format{
-	my ($multiLineVar) = @_;
-	$multiLineVar =~ s/,//g; # commas are invalid anyways in bash
-	$multiLineVar =~ s/[\r]+//g;
-	$multiLineVar =~ s/[\n]+/{NEWLINE_TOKEN}/g;
-	return $multiLineVar;
-}
-
-sub startup_comma_format_to_multiline{
-	my ($multiLineVar) = @_;
-	$multiLineVar =~ s/{NEWLINE_TOKEN}/\r\n/g;
-	return $multiLineVar;
 }
 
 sub check_b4_chdir

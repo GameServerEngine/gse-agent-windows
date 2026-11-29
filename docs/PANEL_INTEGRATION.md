@@ -114,18 +114,19 @@ Panel dependencies for later phases:
 - keep legacy records on legacy RPCs until an explicit compatibility migration
   is approved
 
-Generated Windows `serverStart.bat` watchdogs do not change the Panel command shape. The active control path uses the home-local `status.stopped` marker for shutdown intent, not `AgentScripts/startups/status-<home_id>` hints. The readable batch watchdog derives unique watchdog, BOT, and game titles plus a per-instance BOT supervisor command marker from the management-home folder, deletes a stale stop marker on a fresh Start, checks `status.stopped` before every BOT or game launch path, supervises the optional `_alsorun.cmd`/`_alsoRun.cmd` BOT by WMIC command-line/executable identity with a title fallback, changes into the generated game working directory, and supervises the game with one blocking `start /wait` launch of the relative executable basename.
+Start, Stop, Force Stop and Restart go through the shared game manager (`AgentScripts/GameManager.pm`, the same
+file in the Linux agent; the Windows process handling is in `GameManagerWin.pm`). Start does not change the Panel
+command shape. The Panel `home_path` argument is the server-ID `management_home`; the game runs from
+`<management_home>/gamefiles` and the game manager keeps its state file (`status`) and the generated
+`serverStart.bat` in `management_home`. Start frees the assigned port, launches `cmd.exe /c serverStart.bat`
+through WMI, and returns once the launch succeeded; the game manager's check then confirms the port (RUNNING) or
+counts a failed attempt. Stop records desired STOPPED, kills the launcher tree, the game and the port owner, and
+returns 0 only when the port is free (1 when it is still in use). Every state change (start confirmed, crash,
+automatic restart, failed start, stop) is sent to the Panel as an agent event; see `AGENT_ACTIVITY_EVENTS.md`.
 
-Start returns success after the expected named Cygwin screen session survives the bounded post-launch grace period. It records the actual titled watchdog `cmd.exe` PID in runtime metadata only when that title is discoverable; missing title PID metadata is nonfatal for a CMD hosted inside screen. A second Start while the named screen exists is treated as already running and does not regenerate or relaunch the BAT. Stop writes `status.stopped`, waits briefly for the batch cleanup path, uses any stored watchdog PID as optional additional cleanup, terminates the named screen/session tree, kills the matching BOT supervisor/process tree, kills nonzero/non-System owners of the assigned game port, and verifies the BOT marker/process/title plus configured game port are clear.
-
-The current Windows Start contract treats the Panel `home_path` argument as the
-server-ID `management_home`, not the game payload root. Start requires the XML
-`game_key`, validates it as one safe Windows path segment, and launches the game
-from `<management_home>/<game_key>/<run_dir>`. Existing game XML tokens
-`{GAME_HOME_DIR}` and `{GAME_HOME_DIR_WINDOWS}` still resolve to the game payload
-root for compatibility. New Panel phases should use
-`{MANAGEMENT_HOME_DIR}` or `{MANAGEMENT_HOME_DIR}` only when generated
-commands intentionally reference lifecycle management files.
+Existing game XML tokens `{GAME_HOME_DIR}` and `{GAME_HOME_DIR_WINDOWS}` still resolve to the game payload root
+for compatibility. New Panel phases should use `{MANAGEMENT_HOME_DIR}` or `{MANAGEMENT_HOME_DIR_WINDOWS}` only
+when generated commands intentionally reference lifecycle management files.
 
 Install/update/content RPCs should send `game_key` in the next Panel phase so
 the Windows agent can resolve payload destinations under `game_root`. Until

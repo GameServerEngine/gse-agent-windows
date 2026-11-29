@@ -6,10 +6,10 @@ set -euo pipefail
 # so /etc/profile never runs and PATH is whatever the Windows service environment
 # provides, which does not include the install's own Cygwin bin directories. Every
 # `cygpath` backtick call in agent_core.pl silently returns "" in that environment,
-# and create_screen_cmd_loop previously still returned a well-formed screen command
+# and the old watchdog generator still returned a well-formed screen command
 # built around that empty path: `cmd.exe /c ""`. This asserts the fix stays in place:
 # (1) PATH is repaired at process start so cygpath/screen/wmic/tasklist resolve, and
-# (2) create_screen_cmd_loop refuses to return a command if the batch path is still empty.
+# (2) Start refuses to launch when the server folder's Windows path is still empty.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 agent_file="$repo_root/AgentScripts/agent_core.pl"
@@ -56,23 +56,19 @@ require_order($source, 'use FindBin qw($Bin)', 'abs_path("$Bin/..")', "PATH repa
 require_order($source, 'abs_path("$Bin/..")', 'use constant AGENT_RUN_DIR', "PATH repair runs before config/module loads that may shell out");
 require_text($source, '$ENV{PATH} = join(":", @bin_dirs, ($ENV{PATH} || ""))', "PATH is prepended with the install's own bin directories, not replaced");
 
-# (2) create_screen_cmd_loop must never return a non-empty screen command built on an
-# empty Windows batch path; the empty-path check must run immediately after the
-# cygpath call and before any other use of $server_start_batfile_windows.
-$source =~ /sub create_screen_cmd_loop\s*\{(.*?)\n\}\n\nsub replace_Env_Vars/s
-	or fail("cannot locate create_screen_cmd_loop body");
-my $loop = $1;
+# (2) Start must never launch a game command built on an empty Windows folder path; the
+# empty-path check must follow the cygpath call and come before the game manager start.
+$source =~ /sub universal_start_without_decrypt\s*\{(.*?)\n\}\n/s
+	or fail("cannot locate universal_start_without_decrypt body");
+my $start = $1;
 
-require_text($loop, 'my $server_start_batfile_windows = clean(`cygpath -wa "$server_start_batfile"`);', "cygpath call for the watchdog batch path");
-require_order($loop,
-	'my $server_start_batfile_windows = clean(`cygpath -wa "$server_start_batfile"`);',
-	'if($server_start_batfile_windows eq "")',
-	"empty batch-path check follows the cygpath call");
-require_order($loop, 'if($server_start_batfile_windows eq "")', 'return "";', "empty batch-path check returns before building any screen command");
-require_order($loop,
-	'if($server_start_batfile_windows eq "")',
-	'my ($game_relative_executable, $game_relative_error) = windows_relative_game_executable_name_without_decrypt($game_file);',
-	"empty batch-path check runs before any further command construction");
+require_text($start, 'my $mgmt_win = clean(`cygpath -wa "$management_home"`);', "cygpath call for the server folder");
+require_order($start,
+	'my $mgmt_win = clean(`cygpath -wa "$management_home"`);',
+	'if($mgmt_win eq "")',
+	"empty folder check follows the cygpath call");
+require_order($start, 'if($mgmt_win eq "")', 'return -10;', "empty folder check returns before anything is launched");
+require_order($start, 'return -10;', 'gm()->start(', "empty folder check runs before the game manager start");
 
-print "Screen command empty-batch-path guard and service PATH repair validation passed.\n";
+print "Start empty-folder-path guard and service PATH repair validation passed.\n";
 PERL
