@@ -1,0 +1,44 @@
+name: Sync testing
+
+# Rule: testing is always identical to working. Work is done on working; nobody edits testing directly.
+# Every push to working makes testing equal to working: fast-forward when possible, otherwise testing is
+# reset to working. This does not build a release and does not change VERSION. Releases stay manual
+# (Actions tab, Release, Run workflow).
+on:
+  push:
+    branches: [working]
+  workflow_dispatch:
+
+concurrency:
+  group: sync-testing
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: working
+          fetch-depth: 0
+
+      - name: Make testing identical to working
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin testing || true
+          WORKING=$(git rev-parse HEAD)
+          TESTING=$(git rev-parse -q --verify origin/testing || true)
+          if [ "$WORKING" = "$TESTING" ]; then
+            echo "testing already equals working ($WORKING)."
+            exit 0
+          fi
+          if [ -n "$TESTING" ] && git merge-base --is-ancestor "$TESTING" "$WORKING"; then
+            git push origin "$WORKING:refs/heads/testing"
+          else
+            echo "testing had commits working does not have; resetting it to working."
+            git push --force origin "$WORKING:refs/heads/testing"
+          fi
