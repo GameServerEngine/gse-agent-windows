@@ -2,7 +2,7 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
-## Unreleased
+## 1.13.0 (2026-11-30)
 
 - **FastDL downloads came from the game server:** the agent's own HTTP daemon served game folders directly. Fix: the new RPC `fastdl_sync` (`GSE/FastDlSync.pm`, same file as in the Linux agent) copies only client files into an agent-owned staging folder (`fastdl/<home_id>/`, bz2 for Source and GMod, symlinks never followed), prunes removed files, and pushes it to the file server with rsync over ssh using the agent's own key; with no target the daemon serves the staging folder. Test: `tests/fastdl_sync_test.pl`.
 - Release workflow: publish stable-<version> from the stable branch. Cause: the workflow had no stable case, so a run on stable rebuilt working-latest. Fix: stable now publishes a full release marked latest at the current VERSION, never bumps and leaves working-latest alone.
