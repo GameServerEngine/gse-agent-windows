@@ -3303,6 +3303,67 @@ sub status_parse_df
 	return (0, 0);
 }
 
+# Text of "fsutil volume diskfree X:" -> (total bytes, used bytes). (0, 0) when a line is missing.
+# Numbers may have comma digit groups: "Total bytes : 549,081,575,424 (511.4 GB)".
+sub status_parse_fsutil
+{
+	my ($text) = @_;
+	return (0, 0) unless defined $text;
+	my ($total, $free);
+	foreach my $line (split(/\r?\n/, $text))
+	{
+		if ($line =~ /^\s*Total free bytes\s*:\s*([\d,]+)/i) { ($free = $1) =~ s/,//g; }
+		elsif ($line =~ /^\s*Total bytes\s*:\s*([\d,]+)/i) { ($total = $1) =~ s/,//g; }
+	}
+	return (0, 0) unless (defined $total && defined $free && $total > 0 && $free <= $total);
+	return ($total + 0, $total - $free);
+}
+
+# Disk size of the drive that holds a Windows path -> (total bytes, used bytes, error text).
+# The error text is empty when it worked. Tries Windows fsutil first, then df, then "dir" (free space only,
+# so it can explain the problem but never gives a total).
+sub status_win_disk
+{
+	my ($win_path) = @_;
+	local $SIG{CHLD} = 'DEFAULT';
+	return (0, 0, 'no drive letter in game path') unless (defined $win_path && $win_path =~ /^([A-Za-z]):/);
+	my $drive = uc($1) . ':';
+	my @errors;
+
+	my $sysroot = $ENV{SYSTEMROOT} || 'C:\\Windows';
+	my $sysroot_posix = Cygwin::win_to_posix_path($sysroot);
+	$sysroot_posix = '/cygdrive/c/Windows' unless (defined $sysroot_posix && $sysroot_posix ne '');
+	my $out = `"$sysroot_posix/System32/fsutil.exe" volume diskfree $drive 2>&1`;
+	my $code = $? >> 8;
+	my ($total, $used) = status_parse_fsutil($out);
+	return ($total, $used, '') if $total > 0;
+	push @errors, "fsutil exit $code: " . status_first_line($out);
+
+	my $games_posix = Cygwin::win_to_posix_path($win_path);
+	$out = `df -kP "$games_posix" 2>&1`;
+	$code = $? >> 8;
+	($total, $used) = status_parse_df($out);
+	return ($total, $used, '') if $total > 0;
+	push @errors, "df exit $code: " . status_first_line($out);
+
+	$out = `cmd /c dir $drive\\ 2>&1`;
+	$code = $? >> 8;
+	my $free = ($out =~ /([\d,.]+)\s+bytes free/i) ? $1 : 'unknown';
+	push @errors, "dir exit $code, free $free, total unknown";
+	return (0, 0, substr(join('; ', @errors), 0, 200));
+}
+
+# First line of some command output, without newlines, for short error messages.
+sub status_first_line
+{
+	my ($text) = @_;
+	return '' unless defined $text;
+	my ($line) = grep { /\S/ } split(/\r?\n/, $text);
+	$line = '' unless defined $line;
+	$line =~ s/[\r\n]+//g;
+	return $line;
+}
+
 # Process ids whose program file is inside a folder. A launcher can start the real game outside its own
 # process tree (it exits, or the game detaches), so the folder is the second way to find the game.
 # $paths is pid => full path of the program file. Windows paths ignore case and use either slash.
@@ -3425,10 +3486,18 @@ sub status_sample
 	my $mem_used = $mem_total - $mem_avail;
 	$mem_used = 0 if $mem_used < 0;
 
-	# Storage: the drive that holds the game homes. df is asked about the game folder itself, because
-	# the name Cygwin prints for the drive differs between versions (df reports 1K blocks).
-	my $games_posix = Cygwin::win_to_posix_path(GAME_HOMES_WIN);
-	my ($disk_total, $disk_used) = status_parse_df(`df -kP "$games_posix" 2>/dev/null`);
+	# Storage: the drive that holds the game homes (fsutil first, df as fallback; see status_win_disk).
+	my ($disk_total, $disk_used, $disk_error) = status_win_disk(GAME_HOMES_WIN);
+	if ($disk_total == 0)
+	{
+		# Also tell the service err log, at most once an hour.
+		our $disk_error_logged;
+		if (!$disk_error_logged || time() - $disk_error_logged >= 3600)
+		{
+			print STDERR "disk_error=$disk_error\n";
+			$disk_error_logged = time();
+		}
+	}
 
 	# Inventory is read last so its free memory and free disk space are current. Any failure leaves
 	# the host report out, which keeps this machine closed for placement.
@@ -3451,6 +3520,7 @@ sub status_sample
 	$out .= "mem_used=$mem_used\n";
 	$out .= "disk_total=$disk_total\n";
 	$out .= "disk_used=$disk_used\n";
+	$out .= "disk_error=$disk_error\n" if $disk_total == 0;
 	for my $i (1 .. scalar(@top_cpu)) { $out .= "proc_cpu.$i=$top_cpu[$i - 1]\n"; }
 	for my $i (1 .. scalar(@top_ram)) { $out .= "proc_ram.$i=$top_ram[$i - 1]\n"; }
 	$out .= "$_\n" foreach @homes;

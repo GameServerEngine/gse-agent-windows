@@ -15,7 +15,7 @@ my $src = do { local $/; open(my $fh, '<', "$FindBin::Bin/../AgentScripts/agent_
 foreach my $name (qw(status_win_parse_processes status_win_parse_threads status_main_thread_cores
 	pid_union process_window status_win_cpu_detail status_install_build
 	status_win_parse_volume status_win_volume_rates status_win_host
-	status_parse_df status_pids_under_dir status_game_key))
+	status_parse_df status_parse_fsutil status_pids_under_dir status_game_key))
 {
 	$src =~ /^(sub $name\s*\n\{.*?^\})/ms or die "sub $name not found";
 	eval $1; die $@ if $@;
@@ -153,6 +153,14 @@ my ($dt, $du) = status_parse_df("Filesystem 1024-blocks Used Available Capacity 
 check($dt == 104857600 * 1024 && $du == 52428800 * 1024, 'df line gives total and used bytes');
 my @nodf = status_parse_df('');
 check($nodf[0] == 0 && $nodf[1] == 0, 'no df output gives 0/0');
+
+# fsutil output: comma digit groups, a missing line, and junk.
+my ($ft, $fu) = status_parse_fsutil("Total free bytes                : 297,120,079,872 (276.7 GB)\nTotal bytes                     : 549,081,575,424 (511.4 GB)\n");
+check($ft == 549081575424 && $fu == 549081575424 - 297120079872, 'fsutil gives total and used bytes');
+my @nofree = status_parse_fsutil("Total bytes                     : 549,081,575,424 (511.4 GB)\n");
+check($nofree[0] == 0 && $nofree[1] == 0, 'fsutil without the free line gives 0/0');
+my @junk = status_parse_fsutil("Error: Access is denied.\n");
+check($junk[0] == 0 && $junk[1] == 0, 'fsutil junk gives 0/0');
 
 # The real game is found by its program folder, even when the launcher is not its parent.
 my %paths = (10 => 'C:\\gse\\home\\gameserver\\7\\arma2oaserver.exe', 11 => 'c:\\GSE\\Home\\GameServer\\70\\other.exe', 12 => 'C:\\Windows\\cmd.exe');
