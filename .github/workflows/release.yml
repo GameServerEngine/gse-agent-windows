@@ -1,9 +1,8 @@
 name: Release
 
 # working: every push rebuilds one rolling prerelease, working-latest, at the current VERSION.
-# testing: every push that changes the branch bumps VERSION from the commits since the last
-# testing release (BREAKING CHANGE or type! -> major, feat -> minor, anything else -> fix),
-# commits the new VERSION back with [skip ci], and publishes testing-<version>.
+# testing: publishes testing-<version> for the VERSION already on the branch. It never bumps:
+# the version is set on working and carried unchanged to testing by the sync.
 # The bump commit uses GITHUB_TOKEN, which does not start another workflow run.
 # Manual only: this never runs on a push. Start it from the Actions tab with Run workflow.
 on:
@@ -36,40 +35,14 @@ jobs:
 
           NEW="$CUR"
           if [ "$BRANCH" = "testing" ]; then
-            LAST=$(git tag -l 'testing-*' | sed 's/^testing-//' | grep -E '^[0-9]+([.][0-9]+)*$' | sort -V | tail -1 || true)
-            if [ -n "$LAST" ]; then
-              if git diff --quiet "testing-$LAST" HEAD; then
-                echo "No changes since testing-$LAST; nothing to release."
+            # testing never bumps: it releases the VERSION that was set on working.
+            if git rev-parse -q --verify "refs/tags/testing-$NEW" >/dev/null; then
+              if git diff --quiet "testing-$NEW" HEAD; then
+                echo "testing-$NEW is already released; nothing to do."
                 exit 0
               fi
-              BASE=$(for v in "$CUR" "$LAST"; do echo "$v"; done | sort -V | tail -1)
-              MSGS=$(git log --format='%B' "testing-$LAST..HEAD")
-              if echo "$MSGS" | grep -qE 'BREAKING CHANGE|^[A-Za-z]+([(][^)]*[)])?!:'; then
-                KIND=major
-              elif echo "$MSGS" | grep -qE '^feat([(]|:)'; then
-                KIND=minor
-              else
-                KIND=fix
-              fi
-              IFS=. read -r MA MI PA <<< "$BASE"
-              case "$KIND" in
-                major) MA=$((MA + 1)); MI=0; PA=0 ;;
-                minor) MI=$((MI + 1)); PA=0 ;;
-                *) PA=$((PA + 1)) ;;
-              esac
-              NEW="$MA.$MI.$PA"
-              if git rev-parse -q --verify "refs/tags/testing-$NEW" >/dev/null; then
-                echo "testing-$NEW already exists" >&2
-                exit 1
-              fi
-              echo "Bumping $BASE to $NEW ($KIND change)"
-              echo "$NEW" > VERSION
-
-              git config user.name 'github-actions[bot]'
-              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-              git add -A
-              git commit -m "chore(release): testing $NEW [skip ci]"
-              git push origin "HEAD:refs/heads/testing"
+              echo "testing-$NEW already exists but the code differs. Bump VERSION on working and push again." >&2
+              exit 1
             fi
           fi
 
