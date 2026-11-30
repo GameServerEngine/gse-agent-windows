@@ -625,6 +625,28 @@ sub _stop {
 	return { ok => !$port_open, port_open => $port_open };
 }
 
+# Panel Force Stop: the same hard stop as Stop, and the bot is stopped at once instead of on the next check.
+sub force_stop {
+	my ($self, $id) = @_;
+	my $result = $self->_with_lock($id, $self->{lock_wait}, sub {
+		my $stopped = $self->_stop($id);
+		$self->_stop_bot($id);
+		return $stopped;
+	});
+	return $result // { ok => 0, port_open => 1, reason => 'busy: another request is working on this server' };
+}
+
+# Kills this server's bot and records it STOPPED. Only a live PID that really is the bot is killed
+# (the same check the bot monitor uses), never a reused PID number.
+sub _stop_bot {
+	my ($self, $id) = @_;
+	my $bot = $self->read_state("$id-bot");
+	my $pid = $self->_find_live_pid($bot);
+	$self->{kill_pid}->($pid) if $pid;
+	$self->_set($bot, 'STOPPED', pid => 0, reason => 'force stop') if $pid || $bot->{state} ne 'STOPPED';
+	return 1;
+}
+
 # Called once, for every home, on the first scheduler tick after the agent process
 # starts. desired RUNNING must be tried again even if the previous agent run left the
 # home FAILED with "restart limit reached": that reason describes crashes from the old

@@ -825,88 +825,6 @@ sub create_screen_cmd
 
 }
 
-# Builds the stable Windows console title prefix shared by the generated BAT and
-# the agent-side Start/Stop verification code.
-sub windows_lifecycle_instance_without_decrypt
-{
-	my ($management_home) = @_;
-	$management_home = "" unless(defined($management_home));
-	$management_home =~ s![\\/]+$!!;
-	return basename($management_home);
-}
-
-sub windows_lifecycle_title_without_decrypt
-{
-	my ($management_home, $role) = @_;
-	$role = "" unless(defined($role));
-	return windows_lifecycle_instance_without_decrypt($management_home) . "_$role";
-}
-
-sub windows_lifecycle_bot_marker_without_decrypt
-{
-	my ($management_home) = @_;
-	return "BOT_SUPERVISOR_" . windows_lifecycle_instance_without_decrypt($management_home);
-}
-
-# Returns PIDs whose verbose task-list window title matches the exact lifecycle
-# title. The optional image filter is used for the watchdog cmd.exe lookup.
-sub find_windows_pids_by_window_title_without_decrypt
-{
-	my ($title, $image_name) = @_;
-	my @pids;
-	return @pids unless(defined($title) && $title ne "");
-	$title =~ s/"/ /g;
-	my $image_filter = "";
-	if(defined($image_name) && $image_name ne "")
-	{
-		$image_name =~ s/"/ /g;
-		$image_filter = qq! /FI "IMAGENAME eq $image_name"!;
-	}
-	my $output = `tasklist /V$image_filter /FI "WINDOWTITLE eq $title" /NH 2>/dev/null`;
-	foreach my $line (split(/\r?\n/, $output || ""))
-	{
-		next if($line =~ /^\s*INFO:/i);
-		next if(index($line, $title) < 0);
-		push(@pids, $1) if($line =~ /^\s*\S+\s+([0-9]+)\s+/);
-	}
-	my %seen;
-	return grep { !$seen{$_}++ } @pids;
-}
-
-sub window_title_is_present_without_decrypt
-{
-	my ($title, $image_name) = @_;
-	return find_windows_pids_by_window_title_without_decrypt($title, $image_name) ? 1 : 0;
-}
-
-# Finds the per-home BOT supervisor cmd.exe by its generated command-line marker.
-sub find_windows_cmd_pids_by_command_marker_without_decrypt
-{
-	my ($marker) = @_;
-	my @pids;
-	return @pids unless(defined($marker) && $marker ne "");
-	$marker =~ s/[\r\n"]//g;
-	my $marker_lc = lc($marker);
-	my $table = GameManagerWin::process_table() || [];
-	foreach my $row (@$table)
-	{
-		next unless(lc($row->{Name} || "") eq "cmd.exe");
-		my $command = lc($row->{CommandLine} || "");
-		if(index($command, $marker_lc) >= 0 && index($command, "bot-supervisor") >= 0 && index($command, "serverstart.bat") >= 0)
-		{
-			push(@pids, $row->{ProcessId});
-		}
-	}
-	my %seen;
-	return grep { !$seen{$_}++ } @pids;
-}
-
-sub command_marker_is_present_without_decrypt
-{
-	my ($marker) = @_;
-	return find_windows_cmd_pids_by_command_marker_without_decrypt($marker) ? 1 : 0;
-}
-
 sub game_content_dir {
 	my ($home_path) = @_;
 	my $new = "$home_path/_game_content";
@@ -956,9 +874,7 @@ sub replace_Env_Vars{
 	# point at game_root. New management-home variables expose the parent home.
 	if(defined $management_homepath && $management_homepath ne ""){
 		$exec_cmd =~ s/{MANAGEMENT_HOME_DIR}/$management_homepath/g;
-		$exec_cmd =~ s/{MANAGEMENT_HOME_DIR}/$management_homepath/g;
 		my $windows_management_home_path = clean(`cygpath -wa "$management_homepath"`);
-		$exec_cmd =~ s/{MANAGEMENT_HOME_DIR_WINDOWS}/$windows_management_home_path/g;
 		$exec_cmd =~ s/{MANAGEMENT_HOME_DIR_WINDOWS}/$windows_management_home_path/g;
 	}
 
@@ -1459,577 +1375,6 @@ sub set_desired
 	return gm()->set_desired($home_id, $desired);
 }
 
-sub get_status_hint_path
-{
-	my ($home_id) = @_;
-	$home_id =~ s/[^0-9]//g;
-	return Path::Class::File->new(GAME_STARTUP_DIR, "status-$home_id");
-}
-
-# Desired state is home-local intent only. It never proves that a process or
-# port is alive; process checks below must provide actual runtime evidence.
-sub get_desired_state_file_without_decrypt
-{
-	my ($home_path, $state) = @_;
-	return "" unless(defined($home_path) && $home_path ne "");
-	return "" unless(defined($state) && ($state eq "running" || $state eq "stopped"));
-	return Path::Class::File->new($home_path, "status.$state");
-}
-
-# Atomically publishes exactly one desired-state marker in the management home.
-sub set_desired_state_without_decrypt
-{
-	my ($home_path, $state) = @_;
-	return 0 unless(defined($home_path) && $home_path ne "" && -d $home_path);
-	return 0 unless(defined($state) && ($state eq "running" || $state eq "stopped"));
-
-	my $target = get_desired_state_file_without_decrypt($home_path, $state);
-	my $opposite_state = $state eq "running" ? "stopped" : "running";
-	my $opposite = get_desired_state_file_without_decrypt($home_path, $opposite_state);
-	my $tmp = Path::Class::File->new($home_path, "status.$state.$$." . time() . ".tmp");
-
-	if(open(my $STATE, '>', $tmp))
-	{
-		print {$STATE} time() . "\n";
-		close($STATE);
-	}
-	else
-	{
-		logger "Unable to write desired lifecycle state $state in $home_path: $!";
-		return 0;
-	}
-
-	unlink($opposite) if($opposite ne "" && -e $opposite);
-	if(!rename($tmp, $target))
-	{
-		logger "Unable to publish desired lifecycle state $state in $home_path: $!";
-		unlink($tmp) if(-e $tmp);
-		return 0;
-	}
-	unlink($opposite) if($opposite ne "" && -e $opposite);
-	return 1;
-}
-
-sub get_pid_metadata_path
-{
-	my ($home_id) = @_;
-	$home_id =~ s/[^0-9]//g;
-	return Path::Class::File->new(SERVER_RUNTIME_DIR, "pid-$home_id.kv");
-}
-
-sub read_pid_metadata
-{
-	my ($home_id) = @_;
-	my %values;
-	my $file = get_pid_metadata_path($home_id);
-	return \%values unless(-e $file);
-	if(open(PIDMETA, '<', $file))
-	{
-		while(my $line = <PIDMETA>)
-		{
-			chomp($line);
-			next unless($line =~ /^([^=]+)=(.*)$/);
-			$values{$1} = $2;
-		}
-		close(PIDMETA);
-	}
-	return \%values;
-}
-
-sub clear_pid_metadata
-{
-	my ($home_id) = @_;
-	my $file = get_pid_metadata_path($home_id);
-	unlink($file) if(-e $file);
-}
-
-sub is_pid_alive_without_decrypt
-{
-	my ($pid) = @_;
-	return 0 unless(defined($pid) && $pid =~ /^\d+$/ && $pid > 0);
-	my $retval = system(qq!tasklist /FI "PID eq ${pid}" /NH 2>/dev/null | findstr /R /C:"[ ]${pid}[ ]" >/dev/null 2>&1!);
-	return $retval == 0 ? 1 : 0;
-}
-
-# Returns TCP and UDP owner PIDs for an assigned port without deciding whether
-# those owners are safe to terminate.
-sub collect_port_owners_without_decrypt
-{
-	my ($port, $protocol) = @_;
-	my @owners;
-	my %seen;
-	return @owners unless(defined($port) && $port =~ /^\d+$/ && $port > 0 && $port <= 65535);
-	$protocol = "any" unless(defined($protocol) && $protocol =~ /^(tcp|udp|any)$/i);
-	$protocol = lc($protocol);
-
-	my $output = `netstat -ano 2>/dev/null`;
-	foreach my $line (split(/\r?\n/, $output || ""))
-	{
-		if(($protocol eq "tcp" || $protocol eq "any") && $line =~ /^\s*TCP\s+\S+[:.]$port\s+\S+\s+LISTENING\s+([0-9]+)\s*$/i)
-		{
-			my $pid = $1;
-			next if($seen{"tcp:$pid"});
-			$seen{"tcp:$pid"} = 1;
-			push(@owners, {protocol => "tcp", pid => $pid});
-		}
-		if(($protocol eq "udp" || $protocol eq "any") && $line =~ /^\s*UDP\s+\S+[:.]$port\s+\S*\s*([0-9]+)\s*$/i)
-		{
-			my $pid = $1;
-			next if($seen{"udp:$pid"});
-			$seen{"udp:$pid"} = 1;
-			push(@owners, {protocol => "udp", pid => $pid});
-		}
-	}
-	return @owners;
-}
-
-# Reads process metadata used to avoid killing protected or unrelated Windows processes.
-sub get_windows_process_info_without_decrypt
-{
-	my ($pid) = @_;
-	my %info = (pid => $pid, name => "", executable_path => "", command_line => "", parent_pid => "");
-	return \%info unless(defined($pid) && $pid =~ /^\d+$/ && $pid > 0);
-	my $output = `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "\$p=Get-CimInstance Win32_Process -Filter 'ProcessId=$pid' -ErrorAction SilentlyContinue; if(\$p){'Name='+\$p.Name;'ExecutablePath='+\$p.ExecutablePath;'CommandLine='+\$p.CommandLine;'ParentProcessId='+\$p.ParentProcessId}" 2>/dev/null`;
-	foreach my $line (split(/\r?\n/, $output || ""))
-	{
-		$info{name} = $1 if($line =~ /^Name=(.*)$/);
-		$info{executable_path} = $1 if($line =~ /^ExecutablePath=(.*)$/);
-		$info{command_line} = $1 if($line =~ /^CommandLine=(.*)$/);
-		$info{parent_pid} = $1 if($line =~ /^ParentProcessId=([0-9]+)$/);
-	}
-	return \%info;
-}
-
-sub normalize_process_match_path_without_decrypt
-{
-	my ($value) = @_;
-	$value = "" unless(defined($value));
-	$value =~ s/\\/\//g;
-	$value =~ s/"//g;
-	$value = lc($value);
-	return $value;
-}
-
-sub read_also_run_definition_without_decrypt
-{
-	my ($home_path) = @_;
-	my %definition = (workdir => "", command => "", options => "");
-	return \%definition unless(defined($home_path) && $home_path ne "");
-	my @definition_files = (
-		Path::Class::File->new($home_path, "_alsorun.cmd"),
-		Path::Class::File->new($home_path, "_alsoRun.cmd")
-	);
-	foreach my $definition_file (@definition_files)
-	{
-		next unless(-e $definition_file);
-		if(open(my $ALSO, '<', $definition_file))
-		{
-			while(my $line = <$ALSO>)
-			{
-				chomp($line);
-				$line =~ s/^\s*set\s+//i;
-				next unless($line =~ /^\s*([^=]+?)\s*=\s*(.*?)\s*$/);
-				my $key = lc($1);
-				my $value = $2;
-				$value =~ s/^"//;
-				$value =~ s/"$//;
-				$definition{workdir} = $value if($key eq "workdir" || $key eq "also_workdir");
-				$definition{command} = $value if($key eq "executable" || $key eq "also_command");
-				$definition{options} = $value if($key eq "arguments" || $key eq "also_options");
-			}
-			close($ALSO);
-		}
-		last if($definition{workdir} ne "" || $definition{command} ne "");
-	}
-	return \%definition;
-}
-
-sub also_run_option_identity_without_decrypt
-{
-	my ($options) = @_;
-	$options = "" unless(defined($options));
-	return $1 if($options =~ /([A-Za-z]:[\\\/][^"\s]+)/);
-	return $1 if($options =~ /([\\\/][^"\s]+)/);
-	return "";
-}
-
-sub process_text_matches_also_run_without_decrypt
-{
-	my ($process_text, $definition) = @_;
-	return 0 unless(ref($definition) eq 'HASH');
-	my $command = normalize_process_match_path_without_decrypt($definition->{command});
-	my $workdir = normalize_process_match_path_without_decrypt($definition->{workdir});
-	my $identity_option = normalize_process_match_path_without_decrypt(also_run_option_identity_without_decrypt($definition->{options}));
-	$process_text = normalize_process_match_path_without_decrypt($process_text);
-	return 0 if($process_text eq "" || ($command eq "" && $workdir eq ""));
-
-	my $command_match = ($command ne "" && index($process_text, $command) >= 0) ? 1 : 0;
-	my $workdir_match = ($workdir ne "" && index($process_text, $workdir) >= 0) ? 1 : 0;
-	return 0 unless($command_match || $workdir_match);
-	return 1 if($identity_option eq "");
-	return index($process_text, $identity_option) >= 0 ? 1 : 0;
-}
-
-sub find_windows_pids_for_also_run_without_decrypt
-{
-	my ($home_path) = @_;
-	my @pids;
-	my $definition = read_also_run_definition_without_decrypt($home_path);
-	return @pids unless($definition->{workdir} ne "" && $definition->{command} ne "");
-	my $table = GameManagerWin::process_table() || [];
-	foreach my $row (@$table)
-	{
-		my $text = ($row->{CommandLine} || "") . " " . ($row->{ExecutablePath} || "");
-		push(@pids, $row->{ProcessId}) if(process_text_matches_also_run_without_decrypt($text, $definition));
-	}
-	my %seen;
-	return grep { !$seen{$_}++ } @pids;
-}
-
-# A port owner is attributable only when its executable or command line points
-# at the selected home; otherwise hard-stop must fail instead of guessing.
-sub process_info_matches_home_without_decrypt
-{
-	my ($info, $home_path) = @_;
-	return 0 unless(ref($info) eq 'HASH' && defined($home_path) && $home_path ne "");
-	my @home_prefixes = (normalize_process_match_path_without_decrypt($home_path));
-	my $abs_home = abs_path($home_path);
-	push(@home_prefixes, normalize_process_match_path_without_decrypt($abs_home)) if(defined($abs_home) && $abs_home ne "");
-	my $win_home = clean(`cygpath -wa "$home_path" 2>/dev/null`);
-	push(@home_prefixes, normalize_process_match_path_without_decrypt($win_home)) if($win_home ne "");
-	my $process_text = normalize_process_match_path_without_decrypt(($info->{executable_path} || "") . " " . ($info->{command_line} || ""));
-	foreach my $prefix (@home_prefixes)
-	{
-		next if($prefix eq "");
-		return 1 if(index($process_text, $prefix) >= 0);
-	}
-	return 0;
-}
-
-sub protected_windows_process_reason_without_decrypt
-{
-	my ($pid, $info) = @_;
-	return "invalid PID" unless(defined($pid) && $pid =~ /^\d+$/);
-	return "PID $pid is reserved by Windows" if($pid == 0 || $pid == 4);
-	$info = get_windows_process_info_without_decrypt($pid) unless(ref($info) eq 'HASH');
-	my $name = lc($info->{name} || "");
-	my $command_line = lc($info->{command_line} || "");
-	return "agent Perl process" if($name eq "perl.exe" && $command_line =~ /agent_core\.pl/);
-	return "agent launch shell" if(($name eq "bash.exe" || $name eq "sh.exe") && $command_line =~ /agent_(?:launch|service_wrapper)\.sh/);
-	return "Windows service wrapper" if($name eq "cygrunsrv.exe");
-	return "managed screen infrastructure" if($name eq "screen.exe");
-	return "";
-}
-
-sub read_home_pid_file_without_decrypt
-{
-	my ($home_path, $pid_name) = @_;
-	my @pids;
-	return @pids unless(defined($home_path) && $home_path ne "" && defined($pid_name) && $pid_name =~ /^(?:watchdog|bot|game)\.pid$/);
-	my $pid_file = "$home_path/$pid_name";
-	return @pids unless(-e $pid_file);
-	if(open(my $PIDFILE, '<', $pid_file))
-	{
-		while(my $pid = <$PIDFILE>)
-		{
-			chomp($pid);
-			push(@pids, $pid) if($pid =~ /^\d+$/);
-		}
-		close($PIDFILE);
-	}
-	return @pids;
-}
-
-# Terminates a PID tree only after checking protected-process rules and
-# home ownership evidence.
-sub kill_lifecycle_pid_without_decrypt
-{
-	my ($pid, $home_path, $source, $tracked) = @_;
-	$source = "unknown" unless(defined($source) && $source ne "");
-	return {success => 1, pid => $pid || "", status => "invalid_pid", message => "No valid PID supplied for $source."}
-		unless(defined($pid) && $pid =~ /^\d+$/ && $pid > 0);
-	return {success => 1, pid => $pid, status => "not_running", message => "PID $pid from $source is not running."}
-		unless(is_pid_alive_without_decrypt($pid));
-	if($tracked)
-	{
-		if($pid == 0 || $pid == 4)
-		{
-			my $message = "Refusing to kill PID $pid from $source: PID $pid is reserved by Windows.";
-			logger $message;
-			return {success => 0, pid => $pid, status => "protected_process", message => $message};
-		}
-		logger "Attempting forced stop for $source PID $pid.";
-		my $killed = kill_windows_pid_with_escalation_without_decrypt($pid);
-		return {
-			success => $killed ? 1 : 0,
-			pid => $pid,
-			status => $killed ? "killed" : "kill_failed",
-			message => $killed ? "PID $pid from $source was terminated." : "PID $pid from $source survived taskkill."
-		};
-	}
-
-	my $info = get_windows_process_info_without_decrypt($pid);
-	my $protected_reason = protected_windows_process_reason_without_decrypt($pid, $info);
-	if($protected_reason ne "")
-	{
-		my $message = "Refusing to kill PID $pid from $source: $protected_reason.";
-		logger $message;
-		return {success => 0, pid => $pid, status => "protected_process", message => $message};
-	}
-
-	if(!process_info_matches_home_without_decrypt($info, $home_path))
-	{
-		my $message = "Refusing to kill PID $pid from $source: process is not attributable to $home_path.";
-		logger $message;
-		return {success => 0, pid => $pid, status => "ambiguous_process", message => $message};
-	}
-
-	logger "Attempting forced stop for $source PID $pid.";
-	my $killed = kill_windows_pid_with_escalation_without_decrypt($pid);
-	return {
-		success => $killed ? 1 : 0,
-		pid => $pid,
-		status => $killed ? "killed" : "kill_failed",
-		message => $killed ? "PID $pid from $source was terminated." : "PID $pid from $source survived taskkill."
-	};
-}
-
-sub kill_lifecycle_port_owner_without_decrypt
-{
-	my ($owner, $server_port, $home_path, $tracked_seen) = @_;
-	return {success => 1, pid => "", status => "invalid_port_owner", message => "Invalid port owner."}
-		unless(ref($owner) eq 'HASH' && defined($owner->{pid}) && $owner->{pid} =~ /^\d+$/);
-	my $pid = $owner->{pid};
-	my $protocol = uc($owner->{protocol} || "UNKNOWN");
-	my $source = "$protocol port $server_port owner";
-	my $tracked = (ref($tracked_seen) eq 'HASH' && $tracked_seen->{$pid}) ? 1 : 0;
-	if(!$tracked)
-	{
-		if($pid == 0 || $pid == 4)
-		{
-			return {success => 0, pid => $pid, status => "protected_port_owner", message => "$source PID $pid is reserved by Windows."};
-		}
-		my $info = get_windows_process_info_without_decrypt($pid);
-		my $protected_reason = protected_windows_process_reason_without_decrypt($pid, $info);
-		if($protected_reason ne "")
-		{
-			return {success => 0, pid => $pid, status => "protected_port_owner", message => "Refusing to kill $source PID $pid: $protected_reason."};
-		}
-		logger "Attempting forced stop for untracked $source PID $pid.";
-		my $killed = kill_windows_pid_with_escalation_without_decrypt($pid);
-		return {
-			success => $killed ? 1 : 0,
-			pid => $pid,
-			status => $killed ? "killed" : "kill_failed",
-			message => $killed ? "$source PID $pid was terminated." : "$source PID $pid survived taskkill."
-		};
-	}
-	my $result = kill_lifecycle_pid_without_decrypt($pid, $home_path, $source, $tracked);
-	if(ref($result) eq 'HASH' && !$result->{success})
-	{
-		$result->{status} = "protected_port_owner" if($result->{status} eq "protected_process");
-		$result->{status} = "ambiguous_port_owner" if($result->{status} eq "ambiguous_process");
-	}
-	return $result;
-}
-
-sub tracked_lifecycle_pids_without_decrypt
-{
-	my ($home_id, $home_path) = @_;
-	my @tracked;
-	my $pid_meta = read_pid_metadata($home_id);
-	push(@tracked, $pid_meta->{windows_pid}) if(defined($pid_meta->{windows_pid}) && $pid_meta->{windows_pid} =~ /^\d+$/);
-	push(@tracked, $pid_meta->{game_pid}) if(defined($pid_meta->{game_pid}) && $pid_meta->{game_pid} =~ /^\d+$/);
-	foreach my $pid_name ("watchdog.pid", "bot.pid", "game.pid")
-	{
-		push(@tracked, read_home_pid_file_without_decrypt($home_path, $pid_name));
-	}
-	my %seen;
-	return grep { defined($_) && $_ =~ /^\d+$/ && !$seen{$_}++ } @tracked;
-}
-
-sub remove_verified_lifecycle_runtime_files_without_decrypt
-{
-	my ($home_id, $home_path) = @_;
-	if(defined($home_path) && $home_path ne "")
-	{
-		foreach my $runtime_name ("watchdog.pid", "bot.pid", "game.pid", "game.launch_ts", "serverStart.bat", "bot.def", "_serverStart.bat", "_wmic_helpers.out", "_serverStartPid.ps1", "_serverStartupdated.bat")
-		{
-			my $runtime_file = "$home_path/$runtime_name";
-			unlink($runtime_file) if(-e $runtime_file);
-		}
-	}
-	clear_pid_metadata($home_id);
-	my $legacy_hint = get_status_hint_path($home_id);
-	unlink($legacy_hint) if(-e $legacy_hint);
-}
-
-sub kill_windows_pid_with_escalation_without_decrypt
-{
-	my ($pid) = @_;
-	return 0 unless(defined($pid) && $pid =~ /^\d+$/);
-	system("cmd /C taskkill /F /T /PID $pid >nul 2>&1");
-	return is_pid_alive_without_decrypt($pid) ? 0 : 1;
-}
-
-sub kill_windows_window_title_without_decrypt
-{
-	my ($title, $source) = @_;
-	$source = "window title" unless(defined($source) && $source ne "");
-	return {success => 1, pid => "", status => "no_title", message => "No window title supplied for $source."}
-		unless(defined($title) && $title ne "");
-	$title =~ s/"/ /g;
-	my @before = find_windows_pids_by_window_title_without_decrypt($title);
-	return {success => 1, pid => "", status => "not_running", message => "$source $title is not running."}
-		unless(@before);
-	system(qq!cmd /C taskkill /F /T /FI "WINDOWTITLE eq $title" >nul 2>&1!);
-	my @after = find_windows_pids_by_window_title_without_decrypt($title);
-	return {
-		success => @after ? 0 : 1,
-		pid => join(',', @before),
-		status => @after ? "kill_failed" : "killed",
-		message => @after ? "$source $title survived taskkill." : "$source $title was terminated."
-	};
-}
-
-sub kill_windows_command_marker_without_decrypt
-{
-	my ($marker, $source) = @_;
-	$source = "command marker" unless(defined($source) && $source ne "");
-	my @pids = find_windows_cmd_pids_by_command_marker_without_decrypt($marker);
-	return {success => 1, pid => "", status => "not_running", message => "$source is not running."}
-		unless(@pids);
-	my @results;
-	foreach my $pid (@pids)
-	{
-		next if($pid == 0 || $pid == 4);
-		logger "Attempting forced stop for $source PID $pid.";
-		push(@results, kill_windows_pid_with_escalation_without_decrypt($pid));
-	}
-	my @after = find_windows_cmd_pids_by_command_marker_without_decrypt($marker);
-	return {
-		success => @after ? 0 : 1,
-		pid => join(',', @pids),
-		status => @after ? "kill_failed" : "killed",
-		message => @after ? "$source survived taskkill." : "$source was terminated."
-	};
-}
-
-sub kill_also_run_processes_without_decrypt
-{
-	my ($home_path) = @_;
-	my @pids = find_windows_pids_for_also_run_without_decrypt($home_path);
-	return {success => 1, pid => "", status => "not_running", message => "_alsoRun.cmd BOT process is not running."}
-		unless(@pids);
-	my @results;
-	foreach my $pid (@pids)
-	{
-		push(@results, kill_lifecycle_pid_without_decrypt($pid, $home_path, "_alsoRun.cmd BOT process", 0));
-	}
-	my @failed = grep { ref($_) eq 'HASH' && !$_->{success} } @results;
-	return {
-		success => @failed ? 0 : 1,
-		pid => join(',', @pids),
-		status => @failed ? ($failed[0]->{status} || "kill_failed") : "killed",
-		message => @failed ? join("; ", map { $_->{message} || "BOT cleanup failed" } @failed) : "_alsoRun.cmd BOT process tree was terminated."
-	};
-}
-
-sub kill_home_pid_files_without_decrypt
-{
-	my ($home_path) = @_;
-	return () unless(defined($home_path) && $home_path ne "");
-	my @results;
-	foreach my $pid_name ("watchdog.pid", "bot.pid", "game.pid")
-	{
-		foreach my $pid (read_home_pid_file_without_decrypt($home_path, $pid_name))
-		{
-			push(@results, kill_lifecycle_pid_without_decrypt($pid, $home_path, $pid_name, 1));
-		}
-	}
-	return @results;
-}
-
-sub force_kill_tracked_and_port_without_decrypt
-{
-	my ($home_id, $server_port, $home_path) = @_;
-	my $pid_meta = read_pid_metadata($home_id);
-	my @results;
-	my @tracked_pids = ();
-	push(@tracked_pids, $pid_meta->{windows_pid}) if(defined($pid_meta->{windows_pid}) && $pid_meta->{windows_pid} =~ /^\d+$/);
-	push(@tracked_pids, $pid_meta->{game_pid}) if(defined($pid_meta->{game_pid}) && $pid_meta->{game_pid} =~ /^\d+$/);
-	my %seen;
-	foreach my $pid (@tracked_pids)
-	{
-		next if($seen{$pid});
-		$seen{$pid} = 1;
-		logger "Attempting forced stop for tracked PID $pid.";
-		push(@results, kill_lifecycle_pid_without_decrypt($pid, $home_path, "runtime_status", 1));
-	}
-	foreach my $owner (collect_port_owners_without_decrypt($server_port, "any"))
-	{
-		push(@results, kill_lifecycle_port_owner_without_decrypt($owner, $server_port, $home_path, \%seen));
-	}
-	return @results;
-}
-
-# Definitive hard-stop operation shared by Stop, Force Stop, Restart, and Start
-# preflight. It sets stopped intent before killing and only removes runtime
-# files after verification proves the screen, tracked PIDs, and port owners are gone.
-sub lifecycle_hard_stop_without_decrypt
-{
-	my ($home_id, $server_ip, $server_port, $home_path, $options) = @_;
-	$options = {} unless(ref($options) eq 'HASH');
-	my $remove_startup = exists($options->{remove_startup}) ? $options->{remove_startup} : 1;
-	my $clean_content = exists($options->{clean_content}) ? $options->{clean_content} : 1;
-	my $operation = $options->{operation} || "hard_stop";
-
-	if(!defined($home_id) || $home_id !~ /^[0-9]+$/ || !defined($server_port) || $server_port !~ /^[0-9]+$/ || $server_port < 1 || $server_port > 65535 || !defined($home_path) || $home_path eq "" || !-d $home_path)
-	{
-		return {success => 0, status => "invalid_target", message => "Invalid lifecycle target.", home_id => $home_id || "", ip => $server_ip || "", port => $server_port || "", attempted_pids => [], remaining_pids => []};
-	}
-
-	if(!set_desired_state_without_decrypt($home_path, "stopped"))
-	{
-		return {success => 0, status => "state_write_failed", message => "Unable to set desired state to stopped for $home_path.", home_id => $home_id, ip => $server_ip || "", port => $server_port, attempted_pids => [], remaining_pids => []};
-	}
-
-	my $startup_file = Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port");
-	if($remove_startup && -e $startup_file)
-	{
-		logger "Removing startup flag " . $startup_file . "";
-		unlink($startup_file) or logger "Cannot remove the startup flag file $startup_file $!";
-	}
-
-		logger "Lifecycle $operation requested for HOME ID:$home_id $server_ip:$server_port.";
-		sleep 3 if($operation eq "stop" || $operation eq "force_stop");
-
-		my @kill_results = kill_home_pid_files_without_decrypt($home_path);
-		cleanup_server_content_hooks_without_decrypt($home_path) if($clean_content);
-		push(@kill_results, force_kill_tracked_and_port_without_decrypt($home_id, $server_port, $home_path));
-		push(@kill_results, kill_windows_command_marker_without_decrypt(windows_lifecycle_bot_marker_without_decrypt($home_path), "BOT supervisor marker"));
-		push(@kill_results, kill_also_run_processes_without_decrypt($home_path));
-		push(@kill_results, kill_windows_window_title_without_decrypt(windows_lifecycle_title_without_decrypt($home_path, "bot"), "bot window title"));
-		system("screen -wipe > /dev/null 2>&1");
-
-	my @failed_kills = grep { ref($_) eq 'HASH' && !$_->{success} } @kill_results;
-	if(@failed_kills)
-	{
-		my $message = join("; ", map { $_->{message} || "cleanup failed" } @failed_kills);
-		return {success => 0, status => $failed_kills[0]->{status} || "cleanup_failed", message => $message, home_id => $home_id, ip => $server_ip || "", port => $server_port, kill_results => \@kill_results, attempted_pids => [map { $_->{pid} || "" } @kill_results], remaining_pids => []};
-	}
-
-	my $verify = verify_runtime_stop_complete_without_decrypt($home_id, $server_ip, $server_port, $home_path);
-	if($verify == 0)
-	{
-		remove_verified_lifecycle_runtime_files_without_decrypt($home_id, $home_path);
-		return {success => 1, status => "STOPPED", message => "Lifecycle hard stop completed and verified.", home_id => $home_id, ip => $server_ip || "", port => $server_port, kill_results => \@kill_results, attempted_pids => [map { $_->{pid} || "" } @kill_results], remaining_pids => []};
-	}
-
-	my @remaining = grep { is_pid_alive_without_decrypt($_) } tracked_lifecycle_pids_without_decrypt($home_id, $home_path);
-	return {success => 0, status => "cleanup_failed", message => "Lifecycle hard stop could not verify that all screen, process, and port evidence is gone.", home_id => $home_id, ip => $server_ip || "", port => $server_port, kill_results => \@kill_results, attempted_pids => [map { $_->{pid} || "" } @kill_results], remaining_pids => \@remaining};
-}
-
 sub server_status_without_decrypt
 {
 	my ($home_id, $server_ip, $server_port, $query_port, $rcon_port, $startup_timeout, $state_hint) = @_;
@@ -2066,6 +1411,16 @@ sub universal_start_without_decrypt
 	$GM_WINDOW{$home_id} = time();
 	# Fix permissions before the game manager launches the game (see take_ownership).
 	take_ownership($management_home);
+
+	# Startup flag: the panel checks startups/<ip>-<port> (rfile_exists) to know the server was started here,
+	# for example to stop it before its home is deleted. Stop removes it. It is not replayed at agent start.
+	my $startup_file = Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port");
+	if (open(my $STARTUP, '>', $startup_file))
+	{
+		print $STARTUP "$home_id,$home_path,$server_exe,$run_dir,,$server_port,$server_ip,$cpu,$nice,,,$game_key,$console_log";
+		close($STARTUP);
+	}
+
 	my $gm_result = gm()->start($home_id, command => "\"$mgmt_win\\gamefiles\\$exe_base\" $startup_cmd", workdir => "$mgmt_win\\gamefiles", port => $server_port);
 	logger "Start for HOME ID:$home_id returned " . ($gm_result->{ok} ? "started" : "not started: $gm_result->{reason}") . ".";
 	return $gm_result->{ok} ? 1 : -14;
@@ -2436,32 +1791,9 @@ sub stop_server_without_decrypt
 	$GM_WINDOW{$home_id} = time();
 	# The game manager reports the stop (or a port still in use) to the panel as an agent event.
 	my $stop = gm()->stop($home_id);
+	unlink(Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port")) if(defined($server_ip) && defined($server_port));
 	return 0 if($stop->{ok});
 	logger "Server $server_ip:$server_port could not be fully stopped: " . ($stop->{reason} || "port $server_port still in use");
-	return 1;
-}
-
-# Checks for up to a minute that the named screen, the tracked PIDs, the port owners and the BOT are gone.
-# Returns 0 when everything is gone, 1 when something survived. The stop itself is reported to the panel
-# by the game manager (and by Force Stop), so this sends no event.
-sub verify_runtime_stop_complete_without_decrypt
-{
-	my ($home_id, $server_ip, $server_port, $home_path) = @_;
-	for(my $i = 0; $i <= 30; $i++)
-	{
-		my $session_running = is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1 ? 1 : 0;
-		my @running_pids = grep { is_pid_alive_without_decrypt($_) } tracked_lifecycle_pids_without_decrypt($home_id, $home_path);
-		my @port_owners = collect_port_owners_without_decrypt($server_port, "any");
-		my $bot_title_running = window_title_is_present_without_decrypt(windows_lifecycle_title_without_decrypt($home_path, "bot"));
-		my $bot_marker_running = command_marker_is_present_without_decrypt(windows_lifecycle_bot_marker_without_decrypt($home_path));
-		my @bot_pids = grep { is_pid_alive_without_decrypt($_) } find_windows_pids_for_also_run_without_decrypt($home_path);
-		if(!$session_running && !@running_pids && !@port_owners && !$bot_title_running && !$bot_marker_running && !@bot_pids)
-		{
-			return 0;
-		}
-		sleep 2 if($i < 30);
-	}
-	logger "Server $server_ip:$server_port still has screen, process, BOT marker/process/title, or port evidence after stop escalation.";
 	return 1;
 }
 
@@ -2476,40 +1808,33 @@ sub force_stop_server
 sub force_stop_server_without_decrypt
 {
 	my ($home_id, $server_ip, $server_port, $home_path) = @_;
-	# STOPPED is recorded in the game manager first, or its next check would start the game again.
+	if(!defined($home_id) || $home_id !~ /^[0-9]+$/ || !defined($server_port) || $server_port !~ /^[0-9]+$/ || $server_port < 1 || $server_port > 65535)
+	{
+		return component_update_response(success => 0, status => 'invalid_target', message => 'Invalid force-stop target.', home_id => $home_id || '', ip => $server_ip || '', port => $server_port || '');
+	}
+
+	logger "Force stop requested for HOME ID:$home_id $server_ip:$server_port.";
 	$GM_WINDOW{$home_id} = time();
-	gm()->stop($home_id);
-	my $result = lifecycle_hard_stop_without_decrypt($home_id, $server_ip, $server_port, $home_path, {
-		remove_startup => 1,
-		clean_content => 1,
-		operation => "force_stop"
-	});
-	my $session_running = is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1 ? 1 : 0;
-	my @remaining = ref($result->{remaining_pids}) eq 'ARRAY' ? @{$result->{remaining_pids}} : ();
-	my $process_running = @remaining ? 1 : 0;
-	my @port_owners = collect_port_owners_without_decrypt($server_port, "any");
-	my $port_listening = @port_owners ? 1 : 0;
-	my $success = $result->{success} ? 1 : 0;
-	my $message = $success ? 'Force Stop completed. The game server was not restarted.' : 'Force Stop could not fully stop the server. Review remaining process/session/port state.';
-	queue_agent_event($success ? "server_force_stop_confirmed" : "server_force_stop_failed", $success ? "warning" : "error", {
-		home_id => $home_id,
-		ip => $server_ip,
-		game_port => $server_port,
-		message => $message
-	});
+	# The game manager's hard stop: desired STOPPED (so its check does not start the game again), then the
+	# launcher tree, the game, the port owners and the bot. It reports the stop to the panel as an agent event.
+	my $stop = gm()->force_stop($home_id);
+	cleanup_server_content_hooks_without_decrypt($home_path) if(defined($home_path) && -d $home_path);
+	unlink(Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port")) if(defined($server_ip));
+	my $state = gm()->read_state($home_id);
+	my $success = $stop->{ok} ? 1 : 0;
+	my $message = $success ? 'Force Stop completed. The game server was not restarted.'
+		: 'Force Stop could not fully stop the server: ' . ($state->{reason} || "port $server_port still in use") . '.';
 	return component_update_response(
 		success => $success,
-		status => $success ? 'STOPPED' : ($result->{status} || 'UNRESPONSIVE'),
-		message => $success ? $message : ($result->{message} || $message),
+		status => $success ? 'STOPPED' : 'cleanup_failed',
+		message => $message,
 		home_id => $home_id,
 		ip => $server_ip,
 		port => $server_port,
-		session_running => $session_running,
-		process_running => $process_running,
-		port_listening => $port_listening,
-		attempted_pids => join(',', @{ $result->{attempted_pids} || [] }),
-		killed_pids => join(',', @{ $result->{attempted_pids} || [] }),
-		remaining_pids => join(',', @remaining),
+		session_running => ($state->{session_running} ? 1 : 0),
+		process_running => ($state->{process_running} ? 1 : 0),
+		port_listening => ($state->{port_listening} ? 1 : 0),
+		remaining_pids => ($state->{pid} || ''),
 		log_hint => AGENT_LOG_FILE
 	);
 }

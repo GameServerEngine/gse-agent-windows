@@ -303,9 +303,27 @@ sub port_listening {
 	return @owners ? 1 : 0;
 }
 
+# Windows PIDs of the agent itself and of its parent. Cygwin gives a process its own PID number;
+# /proc/<pid>/winpid holds the Windows PID that netstat and taskkill use.
+sub agent_windows_pids {
+	my @pids;
+	for my $cygwin_pid ($$, getppid()) {
+		open(my $fh, '<', "/proc/$cygwin_pid/winpid") or next;
+		my $win = <$fh>;
+		close $fh;
+		next unless defined $win;
+		$win =~ s/\s+//g;
+		push @pids, $win if $win =~ /^\d+$/;
+	}
+	return @pids;
+}
+
+# Kills a process and its whole tree. Never PID 0 or 4 (Windows itself), and never the agent or its
+# parent (the protected-process rules in docs/GAME_SERVER_LIFECYCLE_CONTRACT.md).
 sub kill_pid {
 	my ($pid) = @_;
-	return 0 unless $pid && $pid =~ /^\d+$/;
+	return 0 unless $pid && $pid =~ /^\d+$/ && $pid > 4;
+	return 0 if grep { $_ == $pid } agent_windows_pids();
 	system("taskkill /F /T /PID $pid >nul 2>&1");
 	my $ok = $? == 0 ? 1 : 0;
 	forget_process_table();
