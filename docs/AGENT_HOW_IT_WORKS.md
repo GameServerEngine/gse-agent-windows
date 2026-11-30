@@ -122,8 +122,9 @@ error instead of killing it.
 ## 10. Known doc drift (fix before relying on these files)
 
 - `docs/WINDOWS_OPERATIONS.md` still points at an unstable archive URL and a 0.1.0
-  release, and `AGENTS.md` uses old workspace paths (`/home/dev/Projects/GSP`). Use this
-  page and the code as the reference until those are corrected.
+  release, and the workspace paths in `AGENTS.md` may be out of date. The agent code lives
+  in `AgentScripts/` in this repo. Use this page and the code as the reference until those
+  are corrected.
 - `docs/GAME_SERVER_LIFECYCLE_CONTRACT.md` describes an earlier batch-file launch model in
   places. Read the code (`GameManager.pm`) for the current launch behavior.
 

@@ -7,42 +7,15 @@ package GSE::FileLock;
 #          the customer's FTP login. Read and execute stay allowed, so the game can still load the file.
 # Unlock = icacls /reset, the file inherits the permissions of its folder again (this also removes the deny entry).
 #
-# This module only builds argument lists and checks paths. It never runs icacls, so it can be tested without Windows.
+# This module only builds argument lists. The path check (safe_relative_lock_path) lives in GSE::LockList.
+# It never runs icacls, so it can be tested without Windows.
 
 use strict;
 use warnings;
 use Exporter 'import';
-use Cwd qw(abs_path);
+use GSE::LockList qw(safe_relative_lock_path);
 
 our @EXPORT_OK = qw(safe_relative_lock_path lock_icacls_commands);
-
-# Returns the path of $line relative to $homedir, or undef when the line must be refused.
-# Accepted: a relative path, or a path that starts with $homedir (what {GAME_HOME_DIR} turns into).
-sub safe_relative_lock_path {
-	my ($homedir, $line) = @_;
-	return undef unless defined $homedir && $homedir ne '' && defined $line;
-
-	$line =~ s/^\s+|\s+$//g;
-	$line =~ s{\\}{/}g;
-	(my $home = $homedir) =~ s{/+$}{};
-	$line =~ s{^\Q$home\E/}{};
-
-	return undef if $line eq '';
-	return undef if $line =~ m{^/};                # absolute path
-	return undef if $line =~ m{^[A-Za-z]:};        # drive letter
-	return undef if $line =~ m{[*?"<>|:]};         # wildcards and characters Windows does not allow
-	return undef if grep { $_ eq '..' } split m{/}, $line;
-
-	# A link inside the home must not point out of it.
-	my $full = "$home/$line";
-	if (-e $full) {
-		my $real_home = abs_path($home);
-		my $real_file = abs_path($full);
-		return undef unless defined $real_home && defined $real_file;
-		return undef unless index($real_file, "$real_home/") == 0;
-	}
-	return $line;
-}
 
 # The icacls argument lists (one array reference per icacls run) for one file.
 # $windows_path is the file as a Windows path, $account the agent account, $action is "lock" or anything else for unlock.

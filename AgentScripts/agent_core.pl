@@ -73,7 +73,8 @@ use Sys::Hostname qw(hostname);
 use File::Spec;
 use POSIX ();
 use GSE::HomeAcl qw(plan_for_home);
-use GSE::FileLock qw(safe_relative_lock_path lock_icacls_commands);
+use GSE::FileLock qw(lock_icacls_commands);
+use GSE::LockList qw(build_lock_list);
 use GSE::FtpAccounts qw(ftp_account_command);
 use GSE::Container::Runtime;
 use GSE::Resource::InventoryWin qw(collect_windows_inventory); # read-only hardware inventory (Phase 2)
@@ -2597,6 +2598,11 @@ sub steam_cmd_without_decrypt
 
 	my $postcmd_mod = $postcmd;
 
+	# Locked files cannot be replaced, so unlock them before the update. The Panel locks them again at the next start.
+	if(defined $filesToLockUnlock && $filesToLockUnlock ne ""){
+		apply_lock_list($home_path, $filesToLockUnlock, "unlock");
+	}
+
 	# Fix permissions
 	my $ownerShipResults = take_ownership($home_path, "str");
 	if(defined $ownerShipResults && $ownerShipResults ne ""){
@@ -4378,19 +4384,21 @@ sub lock_additional_files
 	my ($homedir, $files, $action) = decrypt_params(@_);
 	return "" unless(defined $homedir && $homedir ne "" && defined $files);
 
+	apply_lock_list($homedir, $files, $action);
+	return "";
+}
+
+# Locks or unlocks the XML list plus the executables of the home (when the Panel asked for them).
+# Lines that are not safe paths inside the home are dropped by build_lock_list.
+sub apply_lock_list
+{
+	my ($homedir, $files, $action) = @_;
 	$files =~ s/{NEWLINE_TOKEN}/\n/g;
 	$files = replace_Env_Vars("", "", $homedir, $files);
-	foreach my $line (split /[\r\n]+/, $files)
+	foreach my $relative (build_lock_list($homedir, $files, 'windows'))
 	{
-		my $relative = safe_relative_lock_path($homedir, $line);
-		unless(defined $relative)
-		{
-			logger "lock_additional_files: refused [ $line ], it is not a file inside $homedir.", 1;
-			next;
-		}
 		lock_one_file("$homedir/$relative", $action);
 	}
-	return "";
 }
 
 sub lock_one_file
