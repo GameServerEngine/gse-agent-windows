@@ -672,6 +672,9 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 agent_release_update			=> \&agent_release_update,
 				 agent_update_status			=> \&agent_update_status,
 				 agent_version					=> \&agent_version,
+				 diag_capabilities			=> \&diag_capabilities,
+				 diag_run					=> \&diag_run,
+				 lock_additional_files			=> \&lock_additional_files,
 				 agent_resource_snapshot			=> \&agent_resource_snapshot,
 				 agent_hardware_inventory			=> \&agent_hardware_inventory,
 				 container_capabilities			=> \&container_capabilities,
@@ -4344,6 +4347,34 @@ sub agent_version
 	my $os = `uname -sr 2>/dev/null`;
 	chomp($os);
 	return component_update_response(success => 1, status => 'ok', agent_version => AGENT_VERSION, protocol_version => AGENT_PROTOCOL_VERSION, os => $os, install_path => AGENT_RUN_DIR);
+}
+
+# The standard reply for a method this host cannot run. The panel reads status 'unsupported'.
+sub unsupported_on_this_host_response
+{
+	return component_update_response(success => 0, status => 'unsupported', message => 'Not supported on this host');
+}
+
+sub diag_capabilities
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	return unsupported_on_this_host_response();
+}
+
+sub diag_run
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	return unsupported_on_this_host_response();
+}
+
+# Windows has no chattr, so files cannot be locked here.
+sub lock_additional_files
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	return unsupported_on_this_host_response();
 }
 
 sub agent_win_os_name
