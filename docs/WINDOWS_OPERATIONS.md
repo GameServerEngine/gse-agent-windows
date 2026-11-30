@@ -36,6 +36,16 @@ Installer-Agent-Windows.cmd /ReleaseZipUrl "https://example.invalid/gse-windows-
 
 The installer must not edit the hosts file automatically and must not replace release URLs with IP addresses or non-HTTPS ports.
 
+## FastDL Sync
+
+The RPC `fastdl_sync` (encrypted params: `home_id`, `game_type` = `source`, `gmod` or `goldsrc`, `target`, `excludes`) builds a download folder for one game home so players download maps and models from a separate file server. Same rules and same code as the Linux agent (`AgentScripts/GSE/FastDlSync.pm`, LinuxGSM `fastdl` rules); test: `tests/fastdl_sync_test.pl`.
+
+- The agent finds the game folder from its own records (`home_id`, converted with `cygpath -ua`), never from a path in the request. Symlinks are never followed.
+- Staging folder: `<AgentScripts>/fastdl/<home_id>/`, outside the customer home. Source and GMod files become `*.bz2` (over 150 MB they stay as they are); GoldSrc files are not compressed. Only new or changed files are copied again; staged files whose source is gone are removed.
+- `target` = `user@host:/path/`: the staging folder is sent with `rsync --delete` over ssh, using only the agent key `<AgentScripts>/fastdl/id_ed25519` (a clear error is returned when it is missing; rsync and ssh must be installed in Cygwin). rsync stops after 30 minutes.
+- `target` empty: the alias `gse_<home_id>` is added so the existing FastDownload daemon serves the staging folder.
+- Reply: `files`, `bytes`, `compressed`, `pruned`, `pushed` (0 or 1), `message`.
+
 ## Release Version
 
 The release artifact version starts at semantic version `0.1.0`. This is not the same concept as the agent RPC protocol version `v1.4`.
