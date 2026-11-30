@@ -3,6 +3,8 @@ name: Release
 # working: every push rebuilds one rolling prerelease, working-latest, at the current VERSION.
 # testing: publishes testing-<version> for the VERSION already on the branch. It never bumps:
 # the version is set on working and carried unchanged to testing by the sync.
+# stable: publishes stable-<version> as a full (non-pre) release marked latest for the VERSION already
+# on the branch. It never bumps and never touches working-latest.
 # The bump commit uses GITHUB_TOKEN, which does not start another workflow run.
 # Manual only: this never runs on a push. Start it from the Actions tab with Run workflow.
 on:
@@ -47,9 +49,14 @@ jobs:
           fi
 
           SHA=$(git rev-parse HEAD)
+          PRE=--prerelease
           if [ "$BRANCH" = "testing" ]; then
             TAG="testing-$NEW"
             TITLE="testing $NEW"
+          elif [ "$BRANCH" = "stable" ]; then
+            TAG="stable-$NEW"
+            TITLE="stable $NEW"
+            PRE=--latest
           else
             TAG="working-latest"
             TITLE="working $NEW"
@@ -62,4 +69,4 @@ jobs:
           NAME="gse-agent-windows-$BRANCH-$NEW"
           git archive --format=zip --prefix="$NAME/" -o "$NAME.zip" HEAD
           sha256sum "$NAME.zip" | awk '{print $1}' > "$NAME.zip.sha256"
-          gh release create "$TAG" "$NAME.zip" "$NAME.zip.sha256" gse-agent-windows-install.ps1 --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TITLE" --notes "Built from $BRANCH at $SHA." --prerelease
+          gh release create "$TAG" "$NAME.zip" "$NAME.zip.sha256" gse-agent-windows-install.ps1 --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TITLE" --notes "Built from $BRANCH at $SHA." $PRE
