@@ -87,7 +87,7 @@ my $start = $1;
 require_text($start, 'my $management_home = $home_path', "RPC home_path kept as management_home");
 require_text($start, '$mgmt_win\\\\gamefiles\\\\$exe_base', "game executable under management_home\\gamefiles");
 require_text($start, 'workdir => "$mgmt_win\\\\gamefiles"', "game runs from management_home\\gamefiles");
-reject_text($start, 'set_desired_state_without_decrypt(', "old desired-state markers written by Start");
+reject_text($start, 'status.running', "old desired-state markers written by Start");
 reject_text($start, 'write_bot_definition_without_decrypt(', "bot.def written by Start");
 require_text($source, 'dir_for         => sub { my ($gid) = @_; return GAME_HOMES_WIN . "\\\\$gid"; }', "game manager state lives in the management home");
 $source =~ /sub start_rsync_install\s*\{(.*?)\n\}\n\n### \@return PID/s

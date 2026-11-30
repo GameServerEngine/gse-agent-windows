@@ -13,6 +13,7 @@ Open work for this repo. Types: todo, issue, goal, need. One row per item; never
 | 7 | issue | AGENT_VERSION in agent_core.pl is read from release_version.txt or Cfg Config version (no literal in code). 1.5.2 is set in VERSION and Cfg/Config.pm.default | todo | | |
 | 8 | need | RUNNING health check does not require the port owner to be the saved PID (only the STARTING to RUNNING step does) | todo | | |
 | todo | Write docs/AGENT_HOW_IT_WORKS.md from the code (launch via WMI, adopt on start, port cleanup risk, PowerShell rule) and link it from CLAUDE.md. | done | Claude | |
+| issue | Stale test: AgentScripts/tests/gamemanager_bot_test.pl scenario 5 expected a 30s crash backoff and a CRASHED state on the first failed check. Rewritten to the current rule (miss_limit 3, no backoff). 12 of 12 pass. Fixed 2026-11-29 (Claude). | done | Claude | |
 | 9 | issue | Server 52 showed FAILED while its game ran; two launches at once (stale launched_at, no lock between Panel Start and the check); hand-started games not adopted. Fixed in 1.5.3 (lock, launched_at, adopt, set_desired clears FAILED, startserver.bat and stopserver.bat). Needs a live check on a Windows host | doing | Claude | |
 | 10 | todo | Replace wmic with PowerShell CIM (process list, launch, memory, disk) in 1.5.3. Check on kcwin as the GSPAgent service account (not only as an admin) and count wmiApSrv.exe churn before and after | doing | Claude | |
 | 11 | issue | Hung but alive games (pid and port up, game frozen) are not detected: the check only looks at pid and port | todo | | |

@@ -60,15 +60,16 @@ is($gm->read_state('49')->{pid}, 0, 'stop: dead game PID cleared');
 $alive{3001} = 1; $gm->_set($gm->read_state('49'), 'RUNNING', pid => 3001, port => 2200);
 $gm->stop('49');
 is($gm->read_state('49')->{pid}, 3001, 'stop: live game PID kept');
-# Scenario 5: a crashed game waits for the backoff before the restart.
+# Scenario 5: a dead game is confirmed after miss_limit (3) failed checks, then restarted at once (no backoff).
 $gm->set_desired('49', 'RUNNING');
 $now = 1000; $alive{4000} = 1; $gm->_set($gm->read_state('49'), 'RUNNING', pid => 4000, port => 2200);
 $alive{4000} = 0; my $launches_before = scalar(@launches);
 $now = 1001; $gm->tick('49');
-is($gm->read_state('49')->{state}, 'CRASHED', 'crash: state CRASHED');
-is(scalar(@launches), $launches_before, 'crash: no immediate relaunch');
+is($gm->read_state('49')->{state}, 'RUNNING', 'crash: first failed check still RUNNING');
 $now = 1010; $gm->tick('49');
-is(scalar(@launches), $launches_before, 'crash: still waiting inside backoff');
-$now = 1035; $gm->tick('49');
-is(scalar(@launches), $launches_before + 1, 'crash: relaunched after backoff');
+$now = 1020; $gm->tick('49');
+is($gm->read_state('49')->{state}, 'CRASHED', 'crash: state CRASHED after 3 failed checks');
+is(scalar(@launches), $launches_before, 'crash: no relaunch in the same check');
+$now = 1030; $gm->tick('49');
+is(scalar(@launches), $launches_before + 1, 'crash: restarted at once, no backoff');
 done_testing();
