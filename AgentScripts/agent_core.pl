@@ -3059,22 +3059,23 @@ sub status_win_proc_snapshot
 	# before PowerShell sees it (the same as the listener check in this file).
 	# Win32_Process gives the parent of each process, which the per-server figures need.
 	# KernelModeTime and UserModeTime are in units of 100 ns; dividing by 10000000 gives seconds.
+	# The seventh field is the full path of the program file (empty when Windows hides it).
 	# The sixth field is the creation time in 100 ns ticks. With the PID it names one process for good,
 	# because Windows reuses PIDs. It is empty when Windows reports no creation time.
-	my $ps = q{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}' -f \$_.ProcessId, \$_.ParentProcessId, \$_.Name, ((\$_.KernelModeTime + \$_.UserModeTime) / 10000000), \$_.WorkingSetSize, \$(if (\$_.CreationDate) { \$_.CreationDate.ToUniversalTime().Ticks } else { '' }) }" 2>/dev/null};
+	my $ps = q{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f \$_.ProcessId, \$_.ParentProcessId, \$_.Name, ((\$_.KernelModeTime + \$_.UserModeTime) / 10000000), \$_.WorkingSetSize, \$(if (\$_.CreationDate) { \$_.CreationDate.ToUniversalTime().Ticks } else { '' }), \$_.ExecutablePath }" 2>/dev/null};
 	my $out = `$ps`;
 	return status_win_parse_processes($out);
 }
 
-# Text lines "pid|parent|name|cpu_seconds|working_set|start_ticks" -> (\%cpu, \%ws, \%name, \%parent, \%born).
+# Text lines "pid|parent|name|cpu_seconds|working_set|start_ticks|program_path" -> (\%cpu, \%ws, \%name, \%parent, \%born, \%path).
 # A process without a start time is left out of %born, so it never counts as a known identity.
 sub status_win_parse_processes
 {
 	my ($out) = @_;
-	my (%cpu, %ws, %name, %parent, %born);
+	my (%cpu, %ws, %name, %parent, %born, %path);
 	foreach my $line (split(/\r?\n/, defined $out ? $out : ''))
 	{
-		my @f = split(/\|/, $line, 6);
+		my @f = split(/\|/, $line, 7);
 		# PID 0 is the System Idle Process: its "CPU time" is idle time, not work.
 		next unless (@f >= 5 && $f[0] =~ /^\d+$/ && $f[0] > 0);
 		$parent{$f[0]} = $f[1] + 0;
@@ -3083,8 +3084,9 @@ sub status_win_parse_processes
 		$cpu{$f[0]}    = $f[3] + 0;
 		$ws{$f[0]}     = $f[4] + 0;
 		$born{$f[0]}   = $f[5] if (defined $f[5] && $f[5] =~ /^\d+$/);
+		$path{$f[0]}   = $f[6] if (defined $f[6] && $f[6] =~ /\S/);
 	}
-	return (\%cpu, \%ws, \%name, \%parent, \%born);
+	return (\%cpu, \%ws, \%name, \%parent, \%born, \%path);
 }
 
 # CPU time of every thread of the given processes: pid => { tid => 100 ns ticks }.
@@ -3287,6 +3289,63 @@ sub status_win_host
 	return \%host;
 }
 
+# Text of "df -kP <folder>" -> (total bytes, used bytes). (0, 0) when the line cannot be read.
+sub status_parse_df
+{
+	my ($text) = @_;
+	return (0, 0) unless defined $text;
+	foreach my $line (reverse split(/\r?\n/, $text))
+	{
+		# Name, 1K blocks, used, available, percent, mount point. The name may hold spaces, so count from the right.
+		next unless $line =~ /^(.*?)\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+%\s+/;
+		return ($2 * 1024, $3 * 1024);
+	}
+	return (0, 0);
+}
+
+# Process ids whose program file is inside a folder. A launcher can start the real game outside its own
+# process tree (it exits, or the game detaches), so the folder is the second way to find the game.
+# $paths is pid => full path of the program file. Windows paths ignore case and use either slash.
+sub status_pids_under_dir
+{
+	my ($dir, $paths, $ignore_case) = @_;
+	return () unless (defined $dir && $dir ne '' && ref $paths eq 'HASH');
+	my $prefix = $dir;
+	$prefix =~ s{\\}{/}g;
+	$prefix =~ s{/+$}{};
+	$prefix = lc $prefix if $ignore_case;
+	my @found;
+	foreach my $pid (keys %$paths)
+	{
+		my $path = $paths->{$pid};
+		next unless defined $path;
+		$path =~ s{\\}{/}g;
+		$path = lc $path if $ignore_case;
+		push @found, $pid if index($path, "$prefix/") == 0;
+	}
+	return sort { $a <=> $b } @found;
+}
+
+# The game key of a server (for example "arma2oa_win32"), from the startup file written when it was started.
+# Empty when there is none. A startup file is "<home id>,<path>,<exe>,<run dir>,,<port>,<ip>,<cpu>,<nice>,,,<game key>,<log>".
+sub status_game_key
+{
+	my ($startup_dir, $home_id) = @_;
+	opendir(my $dh, $startup_dir) or return '';
+	my @files = grep { !/^\./ && -f "$startup_dir/$_" } readdir($dh);
+	closedir($dh);
+	foreach my $file (@files)
+	{
+		open(my $fh, '<', "$startup_dir/$file") or next;
+		my $line = <$fh>;
+		close($fh);
+		next unless defined $line;
+		my @f = split(/,/, $line, 13);
+		return $f[11] if (@f >= 12 && $f[0] eq $home_id && $f[11] =~ /^[\w.-]+$/);
+	}
+	return '';
+}
+
 sub status_sample
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
@@ -3308,17 +3367,17 @@ sub status_sample
 	# Two process snapshots one second apart. Each is timed from before to after the call, and the
 	# midpoint stands for the moment it was read, so the Get-Process run time does not skew the window.
 	my $t0 = Time::HiRes::time();
-	my ($cpu_a, $ws_a, $name_a, $parent_a, $born_a) = status_win_proc_snapshot();
+	my ($cpu_a, $ws_a, $name_a, $parent_a, $born_a, $path_a) = status_win_proc_snapshot();
 	# The busiest-thread figure needs the thread times of the game processes at both ends of the window.
 	# The processes of a server are looked up first, then only their threads are read.
-	my $running_a = status_running_homes($ws_a, $parent_a);
+	my $running_a = status_running_homes($ws_a, $parent_a, $path_a);
 	my @game_pids = map { @{ $_->{pids} } } values %$running_a;
 	my $threads_a = status_win_thread_snapshot(@game_pids);
 	my $t1 = Time::HiRes::time();
 	Time::HiRes::usleep(1000000);
 	my $t2 = Time::HiRes::time();
-	my ($cpu_b, $ws_b, $name_b, $parent_b, $born_b) = status_win_proc_snapshot();
-	my $running_b = status_running_homes($ws_b, $parent_b);
+	my ($cpu_b, $ws_b, $name_b, $parent_b, $born_b, $path_b) = status_win_proc_snapshot();
+	my $running_b = status_running_homes($ws_b, $parent_b, $path_b);
 	my $threads_b = status_win_thread_snapshot(@game_pids);
 	my $t3 = Time::HiRes::time();
 	my $elapsed = (($t2 + $t3) / 2) - (($t0 + $t1) / 2);
@@ -3366,21 +3425,10 @@ sub status_sample
 	my $mem_used = $mem_total - $mem_avail;
 	$mem_used = 0 if $mem_used < 0;
 
-	# Storage: the drive that holds the game homes (df reports 1K blocks on Cygwin).
-	my ($drive) = (GAME_HOMES_WIN =~ /^([A-Za-z]:)/);
-	my ($disk_total, $disk_used) = (0, 0);
-	if (defined $drive && open(my $df, "df -lP 2>/dev/null |"))
-	{
-		while (my $line = <$df>)
-		{
-			next unless ($line =~ /^\Q$drive\E\s+/i);
-			my @f = split(/\s+/, $line);
-			next unless (@f >= 4);
-			($disk_total, $disk_used) = (($f[1] || 0) * 1024, ($f[2] || 0) * 1024);
-			last;
-		}
-		close($df);
-	}
+	# Storage: the drive that holds the game homes. df is asked about the game folder itself, because
+	# the name Cygwin prints for the drive differs between versions (df reports 1K blocks).
+	my $games_posix = Cygwin::win_to_posix_path(GAME_HOMES_WIN);
+	my ($disk_total, $disk_used) = status_parse_df(`df -kP "$games_posix" 2>/dev/null`);
 
 	# Inventory is read last so its free memory and free disk space are current. Any failure leaves
 	# the host report out, which keeps this machine closed for placement.
@@ -3410,10 +3458,12 @@ sub status_sample
 }
 
 # Every game server that has a status file: home id => { dir, state, pids }.
-# pids are the game process and the bot (BEC) with all their children; empty when the server is stopped.
+# pids are the game process and the bot (BEC) with all their children, plus any process running a program
+# from the server's own folder (the real game when a launcher started it outside its tree).
+# Empty when the server is stopped.
 sub status_running_homes
 {
-	my ($ws, $parent) = @_;
+	my ($ws, $parent, $paths) = @_;
 	my %running;
 	opendir(my $dh, GAME_HOMES_WIN) or return \%running;
 	my @ids = sort { $a <=> $b } grep { /^\d+$/ && -e GAME_HOMES_WIN . "\\$_\\status" } readdir($dh);
@@ -3422,10 +3472,14 @@ sub status_running_homes
 	{
 		my $state = gm()->read_state($id);
 		my $bot = gm()->read_state("$id-bot");
+		my @tree = (status_pid_tree($state->{pid}, $ws, $parent), status_pid_tree($bot->{pid}, $ws, $parent));
+		# Only while the server is running; a stopped server has no process to find.
+		my @in_folder = $state->{pid} ? status_pids_under_dir(GAME_HOMES_WIN . "\\$id", $paths, 1) : ();
+		foreach my $pid (@in_folder) { push @tree, status_pid_tree($pid, $ws, $parent); }
 		$running{$id} = {
 			dir   => Cygwin::win_to_posix_path(GAME_HOMES_WIN . "\\$id"),
 			state => $state->{state},
-			pids  => [ pid_union(status_pid_tree($state->{pid}, $ws, $parent), status_pid_tree($bot->{pid}, $ws, $parent)) ],
+			pids  => [ pid_union(@tree) ],
 		};
 	}
 	return \%running;
@@ -3468,6 +3522,9 @@ sub status_home_lines
 		my $raw = process_window($first_running->{$id}{pids} || [], $home->{pids}, $first_detail, $last_detail, $elapsed);
 		$raw->{thread_rate} = $main if defined $main && defined $raw->{cpu_seconds};
 		$raw->{version} = 2;
+		$raw->{home_id} = $id + 0;
+		my $game_key = status_game_key(GAME_STARTUP_DIR, $id);
+		$raw->{game_key} = $game_key if $game_key ne '';
 		$raw->{backend} = 'native';
 		# The panel reads storage from the volume figures when this is not linux_storage_bytes.
 		$raw->{io_kind} = 'windows_process_transfer_not_reported';

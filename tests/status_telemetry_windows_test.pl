@@ -14,7 +14,8 @@ use GSE::Resource::InventoryWin qw(collect_windows_inventory);
 my $src = do { local $/; open(my $fh, '<', "$FindBin::Bin/../AgentScripts/agent_core.pl") or die $!; <$fh> };
 foreach my $name (qw(status_win_parse_processes status_win_parse_threads status_main_thread_cores
 	pid_union process_window status_win_cpu_detail status_install_build
-	status_win_parse_volume status_win_volume_rates status_win_host))
+	status_win_parse_volume status_win_volume_rates status_win_host
+	status_parse_df status_pids_under_dir status_game_key))
 {
 	$src =~ /^(sub $name\s*\n\{.*?^\})/ms or die "sub $name not found";
 	eval $1; die $@ if $@;
@@ -146,6 +147,27 @@ check(!exists status_win_host(%base, rates => {})->{read_bps}, 'no volume rates:
 check(!exists status_win_host(%base, os_cpus => 4)->{busy_cpus}, 'Cygwin sees a different CPU count: busy CPUs unknown');
 check(!exists status_win_host(%base, total2 => 1000)->{busy_cpus}, 'no time passed in CPU totals: busy CPUs unknown');
 check(!exists status_win_host(%base, idle2 => 400)->{busy_cpus}, 'idle counter went backwards: busy CPUs unknown');
+
+# Disk of the game drive: the df line is read from the right, so a drive name with a space still works.
+my ($dt, $du) = status_parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\nC:\\ 104857600 52428800 52428800 50% /cygdrive/c\n");
+check($dt == 104857600 * 1024 && $du == 52428800 * 1024, 'df line gives total and used bytes');
+my @nodf = status_parse_df('');
+check($nodf[0] == 0 && $nodf[1] == 0, 'no df output gives 0/0');
+
+# The real game is found by its program folder, even when the launcher is not its parent.
+my %paths = (10 => 'C:\\gse\\home\\gameserver\\7\\arma2oaserver.exe', 11 => 'c:\\GSE\\Home\\GameServer\\70\\other.exe', 12 => 'C:\\Windows\\cmd.exe');
+my @in = status_pids_under_dir('C:\\gse\\home\\gameserver\\7', \%paths, 1);
+check("@in" eq '10', 'only the process inside folder 7 (not folder 70) is found');
+my @none = status_pids_under_dir('C:\\gse\\home\\gameserver\\7', {}, 1);
+check(!@none, 'no processes gives nothing');
+
+# Game key from a startup file.
+my $sdir = tempdir(CLEANUP => 1);
+open(my $sf, '>', "$sdir/1.2.3.4-2302") or die;
+print $sf "7,/h/7,arma2oaserver.exe,.,,2302,1.2.3.4,0,0,,,arma2oa_win32,log";
+close($sf);
+check(status_game_key($sdir, 7) eq 'arma2oa_win32', 'game key read from the startup file');
+check(status_game_key($sdir, 8) eq '', 'unknown home has no game key');
 
 print $fail ? "$fail failed\n" : "all windows telemetry tests passed\n";
 exit($fail ? 1 : 0);
