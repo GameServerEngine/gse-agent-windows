@@ -73,6 +73,7 @@ use Sys::Hostname qw(hostname);
 use File::Spec;
 use POSIX ();
 use GSE::HomeAcl qw(plan_for_home);
+use GSE::FileLock qw(safe_relative_lock_path lock_icacls_commands);
 use GSE::FtpAccounts qw(ftp_account_command);
 use GSE::Container::Runtime;
 use GSE::Resource::InventoryWin qw(collect_windows_inventory); # read-only hardware inventory (Phase 2)
@@ -4369,12 +4370,41 @@ sub diag_run
 	return unsupported_on_this_host_response();
 }
 
-# Windows has no chattr, so files cannot be locked here.
+# Locks or unlocks files of a game home with icacls (see GSE::FileLock). Same inputs and reply as the Linux agent:
+# the reply is an empty string. Lines outside the home are refused and logged.
 sub lock_additional_files
 {
-	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	return unsupported_on_this_host_response();
+	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($homedir, $files, $action) = decrypt_params(@_);
+	return "" unless(defined $homedir && $homedir ne "" && defined $files);
+
+	$files =~ s/{NEWLINE_TOKEN}/\n/g;
+	$files = replace_Env_Vars("", "", $homedir, $files);
+	foreach my $line (split /[\r\n]+/, $files)
+	{
+		my $relative = safe_relative_lock_path($homedir, $line);
+		unless(defined $relative)
+		{
+			logger "lock_additional_files: refused [ $line ], it is not a file inside $homedir.", 1;
+			next;
+		}
+		lock_one_file("$homedir/$relative", $action);
+	}
+	return "";
+}
+
+sub lock_one_file
+{
+	my ($path, $action) = @_;
+	return unless(-e $path);
+	my $windows_path = agent_win_path($path);
+	return if($windows_path eq "");
+
+	foreach my $arguments (lock_icacls_commands($windows_path, USER_RUNNING_SCRIPT, $action))
+	{
+		my $status = system('icacls', @$arguments);
+		logger "icacls failed with exit code " . ($status >> 8) . " for $windows_path", 1 if($status != 0);
+	}
 }
 
 sub agent_win_os_name
