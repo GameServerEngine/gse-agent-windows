@@ -13,8 +13,8 @@ sub show { return join(' | ', map { join(' ', @$_) } @_); }
 
 my $file = 'C:\GSE\home\5\server.cfg';
 check(show(lock_icacls_commands($file, 'gameserver', 'lock')) eq
-	'C:\GSE\home\5\server.cfg /inheritance:d /C /Q | C:\GSE\home\5\server.cfg /deny gameserver:(W,D) /C /Q',
-	'lock: inheritance is copied then removed, then write and delete are denied (read and execute are not)');
+	'C:\GSE\home\5\server.cfg /inheritance:d /C /Q | C:\GSE\home\5\server.cfg /deny gameserver:(W) /C /Q',
+	'lock: inheritance is copied then removed, then only write is denied (read, execute and delete are not: a delete deny stops Windows from starting the file)');
 check(show(lock_icacls_commands($file, 'gameserver', 'unlock')) eq 'C:\GSE\home\5\server.cfg /reset /C /Q',
 	'unlock: reset to the inherited permissions');
 

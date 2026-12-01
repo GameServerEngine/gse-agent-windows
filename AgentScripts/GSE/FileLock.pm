@@ -28,8 +28,10 @@ sub lock_icacls_commands {
 	return (
 		# Keep the inherited entries as normal entries, then stop inheriting.
 		[$windows_path, '/inheritance:d', '/C', '/Q'],
-		# W = write, D = delete. Read and execute are not denied.
-		[$windows_path, '/deny', "$account:(W,D)", '/C', '/Q'],
+		# W = write only (write data, append data, write attributes, write extended attributes).
+		# Do NOT add D (delete): Windows refuses to start an executable or load a library that has a delete deny
+		# ("Access is denied", exit code 5, tested on the game host), so a locked game would never start again.
+		[$windows_path, '/deny', "$account:(W)", '/C', '/Q'],
 	);
 }
 
