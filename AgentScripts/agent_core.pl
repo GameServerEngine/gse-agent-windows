@@ -5435,7 +5435,7 @@ sub shell_action
 		{
 			while(my $line = <DF>)
 			{
-				next unless($line =~ /^.:\s+/);
+				next unless($line =~ m{^[A-Za-z]:(?:[/\s]|\z)});
 				my @fields = split(/\s+/, $line);
 				next unless(@fields >= 4);
 				$total += $fields[1] || 0;
