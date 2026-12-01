@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## Unreleased
+
+- **The admin Storage Space panel showed 0 B for the Windows game host:** the panel asks the agent for `get_disk_usage`, and that reply parsed `df` output only when a line started with the drive letter and a space. Cygwin prints the mount as `C:/GSE/Agent`, so every line was skipped and the panel got 0/0. Fix: the drive check accepts `C:` followed by a slash or the end of the field, so the real volume is counted.
+
 ## 1.13.0 (2026-11-30)
 
 - **FastDL downloads came from the game server:** the agent's own HTTP daemon served game folders directly. Fix: the new RPC `fastdl_sync` (`GSE/FastDlSync.pm`, same file as in the Linux agent) copies only client files into an agent-owned staging folder (`fastdl/<home_id>/`, bz2 for Source and GMod, symlinks never followed), prunes removed files, and pushes it to the file server with rsync over ssh using the agent's own key; with no target the daemon serves the staging folder. Test: `tests/fastdl_sync_test.pl`.
