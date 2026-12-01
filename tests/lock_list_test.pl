@@ -32,23 +32,19 @@ symlink($outside, "$home/linkdir");
 my $token = EXECUTABLES_TOKEN;
 sub list { return join(',', build_lock_list(@_)); }
 
-# Windows
-check(list($home, "server.cfg\n$token", 'windows') eq 'server.cfg,bin/lib.DLL,run.bat,server.exe',
-	'windows: XML file plus .exe/.dll/.bat, not .so, .sh, plain files or links');
-# Linux
-check(list($home, "server.cfg\n$token", 'linux') eq 'server.cfg,bin/tool,lib.so,lib.so.1,start.sh',
-	'linux: XML file plus .so, .sh and files with the execute bit (not .exe without the bit)');
-# Container: the Panel leaves the token out
-check(list($home, "server.cfg", 'windows') eq 'server.cfg', 'container (no token): only the XML list');
-check(list($home, "", 'linux') eq '', 'container (no token) and empty XML list: nothing');
+# Only the XML list is locked, with or without the old executables line from an older Panel
+check(list($home, "server.cfg\n$token", 'windows') eq 'server.cfg', 'windows: the old executables line is ignored, only the XML list is locked');
+check(list($home, "server.cfg\n$token", 'linux') eq 'server.cfg', 'linux: the old executables line is ignored, only the XML list is locked');
+check(list($home, "server.cfg", 'windows') eq 'server.cfg', 'only the XML list');
+check(list($home, "", 'linux') eq '', 'empty XML list: nothing');
+check(list($home, $token, 'windows') eq '', 'the old executables line alone: nothing');
 # Doubles
-check(list($home, "server.exe\n$home/server.exe\n$token", 'windows') eq 'server.exe,bin/lib.DLL,run.bat', 'a file named twice is listed once');
+check(list($home, "server.exe\n$home/server.exe\n", 'windows') eq 'server.exe', 'a file named twice is listed once');
 # Refusals
 check(list($home, "../x\n/etc/passwd\nlinkdir/evil.exe\n", 'linux') eq '', 'linux: .., absolute paths and links out of the home are refused');
 check(!defined safe_relative_lock_path($home, 'C:\x', 'windows'), 'windows: a drive path is refused');
 check(!defined safe_relative_lock_path($home, 'cfg/*.cfg', 'windows'), 'windows: a wildcard is refused');
 check(defined safe_relative_lock_path($home, 'cfg/a:b', 'linux'), 'linux: a colon is a normal character');
-check(list($home, $token, 'windows') !~ /evil|linked/, 'executable links are never listed');
 
 print $failures ? "$failures FAILED\n" : "all passed\n";
 exit($failures ? 1 : 0);

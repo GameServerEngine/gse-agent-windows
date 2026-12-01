@@ -4,6 +4,7 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased
 
+- **Executables and libraries were locked even though the game XML did not list them:** every start, restart and update locked all executables and libraries of the game folder, and a locked program could not be started or loaded on Windows. Fix: the agent now locks only the files named in the game XML `<lock_files>` tag (`GSE::LockList`); the old `{LOCK_EXECUTABLES}` line from an older Panel is ignored.
 - **A game server would not start again after the Panel started, restarted or updated it (exit code 5):** the file lock denied write and delete on every executable and library in the game folder, and Windows refuses to start a program or load a library that has a delete deny. Fix: the lock now denies write only (`(W)` in `GSE::FileLock`), so the game can still run. Folders locked by the old rule are fixed with `icacls <file> /reset`.
 - **The admin Storage Space panel showed 0 B for the Windows game host:** the panel asks the agent for `get_disk_usage`, and that reply parsed `df` output only when a line started with the drive letter and a space. Cygwin prints the mount as `C:/GSE/Agent`, so every line was skipped and the panel got 0/0. Fix: the drive check accepts `C:` followed by a slash or the end of the field, so the real volume is counted.
 
