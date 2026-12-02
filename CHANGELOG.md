@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## 1.13.3 (2026-12-03)
+
+- **Game tester can log in to Steam (`scripts/game-tester/`, tester 1.3.0):** Steam apps that refuse anonymous logins (Arma 3, BrainBread 2 and others) were skipped as "needs login". The tester now takes the Steam account through `--steam-cred-file` (or `GSE_STEAM_USER` / `GSE_STEAM_PASS` / `GSE_STEAM_GUARD`), tries anonymous first and uses the account only when Steam refuses, reuses the agent's own SteamCMD login, and removes the account from every log and report. New verdicts `FAIL_STEAM_GUARD`, `FAIL_STEAM_LOGIN`, `FAIL_STEAM_NOT_OWNED`. No agent code change.
+
 ## 1.13.2 (2026-12-03)
 
 - **Game tester added (`scripts/game-tester/`):** there was no repeatable way to check that each game XML installs, starts, stops, restarts and uninstalls cleanly. `gse_game_test.py` (Python 3.8+, same file as in the Panel and the other agent) does that for one or more games and writes a report; run it by hand on the machine, or let the Panel run it from Billing > Hardware > Game tests. It also fails a game whose XML does not name its log (`<console_log>`) and keeps console output and game logs in the report. No agent code changed and no VERSION bump.

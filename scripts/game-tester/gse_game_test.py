@@ -38,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -48,7 +49,7 @@ try:  # optional
 except Exception:  # pragma: no cover
     psutil = None
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 IS_WIN = os.name == "nt"
 HOST_OS = "windows" if IS_WIN else "linux"
 CLK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -150,6 +151,56 @@ class StageFail(Exception):
         self.msg = msg
 
 
+# --------------------------------------------------------------------------- secrets
+STEAM_CREDS = {}   # {"user", "pass", "guard"} for this run only. Never put into args, a report or a log.
+SECRETS = []       # strings that must never appear in anything the tester writes
+
+
+def redact(text):
+    if not text:
+        return text
+    for sec in SECRETS:
+        if sec and len(sec) >= 3:
+            text = text.replace(sec, "***")
+    return re.sub(r"(set_steam_guard_code)\s+\S+", r"\1 ***", text)
+
+
+def redact_file(path):
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    red = redact(raw)
+    if red != raw:
+        Path(path).write_text(red, encoding="utf-8")
+
+
+def load_steam_creds(cred_file, delete_after):
+    """Steam account for apps that refuse anonymous logins. File: line 1 user, line 2 password, line 3 optional
+    Steam Guard code. Or the environment: GSE_STEAM_USER / GSE_STEAM_PASS / GSE_STEAM_GUARD."""
+    user = pw = guard = ""
+    if cred_file:
+        p = Path(cred_file)
+        try:
+            parts = (p.read_text(encoding="utf-8").split("\n") + ["", "", ""])[:3]
+            user, pw, guard = (x.rstrip("\r") for x in parts)
+        except OSError as exc:
+            print(f"cannot read --steam-cred-file: {exc}", file=sys.stderr)
+        finally:
+            if delete_after:
+                with contextlib.suppress(OSError):
+                    p.write_bytes(b"\0" * 256)
+                    p.unlink()
+    else:
+        user, pw, guard = (os.environ.get(k, "") for k in ("GSE_STEAM_USER", "GSE_STEAM_PASS", "GSE_STEAM_GUARD"))
+    for k in ("GSE_STEAM_USER", "GSE_STEAM_PASS", "GSE_STEAM_GUARD"):
+        os.environ.pop(k, None)          # do not hand them on to the game processes
+    STEAM_CREDS.clear()
+    if user and user.lower() != "anonymous" and pw:
+        STEAM_CREDS.update({"user": user, "pass": pw, "guard": guard})
+        SECRETS.extend(x for x in (user, pw, guard) if x)
+
+
 # --------------------------------------------------------------------------- recorder
 class Progress:
     """Small JSON file the panel can poll for the 'Test' button."""
@@ -181,7 +232,7 @@ class Recorder:
         self.stages = {}
 
     def log(self, level, msg):
-        line = f"{iso()} [{level}] {msg}"
+        line = redact(f"{iso()} [{level}] {msg}")
         self.logf.write(line + "\n")
         print(line, flush=True)
 
@@ -274,7 +325,7 @@ def load_plan(xml_path, os_name, mod_key=None):
     mods = []
     for m in root.iter("mod"):
         mods.append({"key": m.get("key", ""), "name": _t(m, "name"), "installer_name": _t(m, "installer_name"),
-                     "installer_login": _t(m, "installer_login", "anonymous"), "betaname": _t(m, "betaname"),
+                     "installer_login": _t(m, "installer_login", ""), "betaname": _t(m, "betaname"),
                      "betapwd": _t(m, "betapwd")})
     plan["mods"] = mods
     sel = None
@@ -826,13 +877,118 @@ def ensure_steamcmd(args, fakehome, rec):
     return str(cand)
 
 
-def classify_steam_failure(text):
+def classify_steam_failure(text, used_account=False):
+    if used_account:
+        if re.search(r"Steam Guard code was invalid|Invalid Login Auth Code|code (has )?expired", text, re.I):
+            return "STEAM_GUARD_INVALID"
+        if re.search(r"Steam Guard|Two-?factor|Account Logon Denied|set_steam_guard_code", text, re.I):
+            return "STEAM_GUARD_NEEDED"
+        if re.search(r"Invalid Password|Login Failure|Rate Limit Exceeded|Account Disabled|Too many login failures|FAILED \(login", text, re.I):
+            return "STEAM_BAD_LOGIN"
+        if re.search(r"No subscription|Failed to install app .*\(No subscription\)", text, re.I):
+            return "STEAM_NOT_OWNED"
     if re.search(r"Invalid Password|Login Failure|No subscription|Missing configuration|Rate Limit Exceeded|requires? (a )?(valid )?(steam )?(login|account)|Failed to install app .*\(No subscription\)", text, re.I):
         return "NEEDS_LOGIN"
     m = re.search(r"Error! App '(\d+)' state is (0x[0-9a-f]+) after update job", text)
     if m:
         return f"STEAM_STATE_{m.group(2)}"
     return "STEAM_UNKNOWN"
+
+
+def _steam_run(plan, game_root, args, steamcmd, fakehome, outdir, rec, use_account, with_guard=False):
+    """One full steamcmd install (with retries) as anonymous or as the panel's Steam account.
+    Returns the install record, or the string 'NEEDS_LOGIN' when anonymous was refused."""
+    mod = plan["mod"]
+    lines = ["@ShutdownOnFailedCommand 1", "@NoPromptForPassword 1", f"@sSteamCmdForcePlatformType {plan['os']}"]
+    if plan.get("arch") in ("x64", "x86_64", "64"):
+        lines.append("@sSteamCmdForcePlatformBitness 64")
+    elif plan.get("arch") in ("x86", "32"):
+        lines.append("@sSteamCmdForcePlatformBitness 32")
+    lines.append(f'force_install_dir "{game_root}"')
+    shown = list(lines)                      # the copy that goes into the report: never holds a secret
+    if use_account:
+        if with_guard and STEAM_CREDS.get("guard"):
+            lines.append(f"set_steam_guard_code {STEAM_CREDS['guard']}")
+            shown.append("set_steam_guard_code ***")
+        lines.append(f"login {STEAM_CREDS['user']} {STEAM_CREDS['pass']}")
+        shown.append("login <panel Steam account> ***")
+    else:
+        lines.append("login anonymous")
+        shown.append("login anonymous")
+    app = f"app_update {mod['installer_name']}"
+    if mod["betaname"]:
+        app += f" -beta {mod['betaname']}" + (f" -betapassword {mod['betapwd']}" if mod["betapwd"] else "")
+    tail = [app + (" validate" if args.validate else ""), "exit"]
+    lines += tail
+    shown += tail
+    (Path(outdir) / "steamcmd_install.txt").write_text("\n".join(shown) + "\n", encoding="utf-8")
+    log = Path(outdir) / "install_steamcmd.log"
+    env = dict(os.environ)
+    in_fake = str(Path(steamcmd).resolve()).startswith(str(Path(fakehome).resolve()))
+    if not use_account or in_fake:
+        env["HOME"] = str(fakehome)          # isolated; an account login on the agent's own steamcmd keeps the real HOME so its cached Steam Guard login is reused
+    secret_script = None
+    if use_account:
+        fd, secret_script = tempfile.mkstemp(prefix=".gse_steam_", suffix=".txt", dir=str(fakehome))
+        with os.fdopen(fd, "w", encoding="utf-8") as sf:
+            sf.write("\n".join(lines) + "\n")
+        script = Path(secret_script)
+    else:
+        script = Path(outdir) / "steamcmd_run.txt"
+        script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    who = ("account+guard code" if with_guard else "account") if use_account else "anonymous"
+    last_err = ""
+    try:
+        for attempt in range(1, args.install_retries + 2):
+            rec.log("INFO", f"steamcmd attempt {attempt} ({who}): {steamcmd} +runscript <script>")
+            t0 = time.time()
+            with open(log, "ab") as lf:
+                lf.write(f"\n===== attempt {attempt} ({who}) {iso()} =====\n".encode())
+                lf.flush()
+                p = subprocess.Popen([steamcmd, "+runscript", str(script), "+exit"], stdout=lf, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, env=env, cwd=str(Path(steamcmd).parent),
+                                     start_new_session=not IS_WIN)
+                last_beat = 0
+                while p.poll() is None:
+                    time.sleep(5)
+                    el = time.time() - t0
+                    if el - last_beat >= 60:
+                        last_beat = el
+                        rec.log("INFO", f"steamcmd still running {int(el)}s, game dir {human_bytes(dir_size(game_root))}")
+                    if el > args.install_timeout:
+                        with contextlib.suppress(Exception):
+                            os.killpg(p.pid, signal.SIGKILL)
+                        redact_file(log)
+                        raise StageFail("FAIL_INSTALL", f"steamcmd timed out after {args.install_timeout}s")
+            redact_file(log)
+            out = read_text(log)
+            if re.search(r"Success! App '\d+' fully installed", out):
+                return {"seconds": round(time.time() - t0, 1), "attempts": attempt, "tool": "steamcmd", "login": who}
+            cls = classify_steam_failure(out, use_account)
+            last_err = cls
+            rec.log("WARN", f"steamcmd attempt {attempt} ({who}) failed: {cls} rc={p.returncode}")
+            if cls == "STEAM_GUARD_NEEDED":
+                if not with_guard and STEAM_CREDS.get("guard"):
+                    return "NEEDS_GUARD"
+                raise StageFail("FAIL_STEAM_GUARD", "Steam wants a Steam Guard code for the panel's account on this machine and none is set. "
+                                "Log in once by hand as the agent user (steamcmd +login <user>, enter the emailed code) so the login is cached, "
+                                "or put a fresh code in the panel's Steam settings")
+            if cls == "STEAM_GUARD_INVALID":
+                raise StageFail("FAIL_STEAM_GUARD", "Steam rejected the Steam Guard code in the panel's Steam settings (codes are single use and "
+                                "expire within minutes). Put a fresh code in, or log in once by hand as the agent user so the login is cached")
+            if cls == "STEAM_BAD_LOGIN":
+                raise StageFail("FAIL_STEAM_LOGIN", "Steam refused the panel's Steam account (wrong password, rate limit or locked); "
+                                "see install_steamcmd.log. Not retried, to avoid locking the account")
+            if cls == "STEAM_NOT_OWNED":
+                raise StageFail("FAIL_STEAM_NOT_OWNED", f"the panel's Steam account has no license for app {mod['installer_name']}")
+            if cls == "NEEDS_LOGIN" and not use_account:
+                return "NEEDS_LOGIN"
+            time.sleep(5)
+    finally:
+        if secret_script:
+            with contextlib.suppress(OSError):
+                os.remove(secret_script)
+    raise StageFail("FAIL_INSTALL", f"steamcmd failed ({last_err}); see install_steamcmd.log")
 
 
 def install_steam(plan, game_root, args, fakehome, outdir, rec):
@@ -842,55 +998,28 @@ def install_steam(plan, game_root, args, fakehome, outdir, rec):
             rec.log("INFO", "no Steam app id: the XML installs through <post_install> only")
             return {"seconds": 0, "attempts": 1, "tool": "post_install-only"}
         raise StageFail("SKIPPED_NO_APPID", "no <installer_name> (Steam app id) for the selected mod")
-    login = mod["installer_login"] or "anonymous"
-    if login != "anonymous":
-        raise StageFail("SKIPPED_NEEDS_LOGIN", f"installer_login={login}: needs a Steam account")
+    xml_login = mod["installer_login"]
+    if xml_login and xml_login != "anonymous":
+        raise StageFail("SKIPPED_NEEDS_LOGIN", f"installer_login={xml_login}: the XML names a Steam user but no password for it")
+    have_account = bool(STEAM_CREDS.get("user") and STEAM_CREDS.get("pass"))
+    mode = args.steam_login
+    if mode == "account" and not have_account:
+        raise StageFail("SKIPPED_NEEDS_LOGIN", "--steam-login account was asked for but no Steam account was supplied (--steam-cred-file)")
     steamcmd = ensure_steamcmd(args, fakehome, rec)
-    script = Path(outdir) / "steamcmd_install.txt"
-    lines = ["@ShutdownOnFailedCommand 1", "@NoPromptForPassword 1", f"@sSteamCmdForcePlatformType {plan['os']}"]
-    if plan.get("arch") in ("x64", "x86_64", "64"):
-        lines.append("@sSteamCmdForcePlatformBitness 64")
-    elif plan.get("arch") in ("x86", "32"):
-        lines.append("@sSteamCmdForcePlatformBitness 32")
-    lines += [f'force_install_dir "{game_root}"', "login anonymous"]
-    app = f"app_update {mod['installer_name']}"
-    if mod["betaname"]:
-        app += f" -beta {mod['betaname']}" + (f" -betapassword {mod['betapwd']}" if mod["betapwd"] else "")
-    lines += [app + (" validate" if args.validate else ""), "exit"]
-    script.write_text("\n".join(lines) + "\n")
-    log = Path(outdir) / "install_steamcmd.log"
-    env = dict(os.environ, HOME=str(fakehome))
-    last_err = ""
-    for attempt in range(1, args.install_retries + 2):
-        rec.log("INFO", f"steamcmd attempt {attempt}: {steamcmd} +runscript {script}")
-        t0 = time.time()
-        with open(log, "ab") as lf:
-            lf.write(f"\n===== attempt {attempt} {iso()} =====\n".encode())
-            lf.flush()
-            p = subprocess.Popen([steamcmd, "+runscript", str(script), "+exit"], stdout=lf, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, env=env, cwd=str(Path(steamcmd).parent),
-                                 start_new_session=not IS_WIN)
-            last_beat = 0
-            while p.poll() is None:
-                time.sleep(5)
-                el = time.time() - t0
-                if el - last_beat >= 60:
-                    last_beat = el
-                    rec.log("INFO", f"steamcmd still running {int(el)}s, game dir {human_bytes(dir_size(game_root))}")
-                if el > args.install_timeout:
-                    with contextlib.suppress(Exception):
-                        os.killpg(p.pid, signal.SIGKILL)
-                    raise StageFail("FAIL_INSTALL", f"steamcmd timed out after {args.install_timeout}s")
-        out = read_text(log)
-        if re.search(r"Success! App '\d+' fully installed", out):
-            return {"seconds": round(time.time() - t0, 1), "attempts": attempt, "tool": "steamcmd"}
-        cls = classify_steam_failure(out)
-        last_err = cls
-        rec.log("WARN", f"steamcmd attempt {attempt} failed: {cls} rc={p.returncode}")
-        if cls == "NEEDS_LOGIN":
-            raise StageFail("SKIPPED_NEEDS_LOGIN", "SteamCMD says this app needs a logged-in Steam account")
-        time.sleep(5)
-    raise StageFail("FAIL_INSTALL", f"steamcmd failed ({last_err}); see install_steamcmd.log")
+    order = {"anonymous": [False], "account": [True], "auto": [False, True] if have_account else [False]}[mode]
+    for use_account in order:
+        res = _steam_run(plan, game_root, args, steamcmd, fakehome, outdir, rec, use_account)
+        if res == "NEEDS_GUARD":
+            rec.log("INFO", "Steam wants a Steam Guard code for this machine: retrying once with the code from the panel's Steam settings")
+            res = _steam_run(plan, game_root, args, steamcmd, fakehome, outdir, rec, use_account, with_guard=True)
+        if res != "NEEDS_LOGIN":
+            return res
+        if use_account is False and True in order:
+            rec.log("INFO", "Steam refused an anonymous login for this app: retrying with the panel's Steam account")
+            continue
+    hint = ("no Steam account was supplied to the tester (the panel passes the account from Settings > Steam user)"
+            if not have_account else "Steam refused it")
+    raise StageFail("SKIPPED_NEEDS_LOGIN", f"SteamCMD says this app needs a logged-in Steam account: {hint}")
 
 
 def install_copy(plan, game_root, rec):
@@ -1955,8 +2084,15 @@ def main(argv=None):
                     help="do not try to fix simple blockers (EULA, wrong exe path, exec permission, port clash) and re-test")
     ap.add_argument("--autofix-rounds", type=int, default=2, help="how many fix-and-retest rounds per game")
     ap.add_argument("--purge-work", action="store_true", help="delete the work dir (steamcmd cache included) when finished; reports stay")
+    ap.add_argument("--steam-cred-file", default=None,
+                    help="file with the Steam account for apps that refuse anonymous logins: line 1 user, line 2 password, "
+                         "line 3 optional Steam Guard code (or set GSE_STEAM_USER/GSE_STEAM_PASS/GSE_STEAM_GUARD)")
+    ap.add_argument("--delete-steam-cred-file", action="store_true", help="delete the credential file as soon as it is read (the panel does this)")
+    ap.add_argument("--steam-login", choices=["auto", "anonymous", "account"], default="auto",
+                    help="auto: anonymous first, the account only when Steam refuses anonymous (default)")
     ap.add_argument("--allow-root", action="store_true")
     args = ap.parse_args(argv)
+    load_steam_creds(args.steam_cred_file, args.delete_steam_cred_file)
 
     if not IS_WIN and os.geteuid() == 0 and not args.allow_root and not (args.list or args.dry_run):
         print("Refusing to run game servers as root. Use an unprivileged user or --allow-root.", file=sys.stderr)

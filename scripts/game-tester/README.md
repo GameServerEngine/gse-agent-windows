@@ -51,6 +51,19 @@ It then runs the whole test again with the repaired XML; that second run is the 
 ## From the panel
 Billing > Hardware > Game tests. Pick games and agents, press Queue tests. For each pair the panel pushes the tester and the XML to the agent, assigns the game port from 28000-28100 like it does for homes (avoiding the ports in its database), runs the tester detached, follows its progress file, stores the report, and deletes the test folder on the agent. The report, console output and game logs are unpacked into `<panel>/logs/game-tests/test<id>/` (not served by the web server) and can be read on the test's page: click a file to read it (logs open at the end), or download it. One test runs at a time on each agent. See `docs/features/game-tester.md` in the panel repository.
 
+## Steam accounts and Steam Guard
+Some Steam apps (Arma 3, BrainBread 2, ...) refuse anonymous logins. Give the tester the account like the panel does:
+
+    printf 'steamuser\nsteampassword\n123AB\n' > ~/steam.cred && chmod 600 ~/steam.cred      # line 3 (Steam Guard code) is optional
+    python3 gse_game_test.py --xml arma3.xml --steam-cred-file ~/steam.cred --steamcmd ~/GSP/steamcmd/steamcmd.sh
+
+(or set GSE_STEAM_USER, GSE_STEAM_PASS, GSE_STEAM_GUARD). `--steam-login auto` (default) tries anonymous first and the account only when Steam refuses;
+`anonymous` and `account` force one. The panel passes `--delete-steam-cred-file`, so the file disappears as soon as it is read.
+The account is removed from every log and report. Steam Guard: the account is tried without the code first (a cached login on that machine works);
+the code is sent only if Steam asks, and codes are single use. If you see `FAIL_STEAM_GUARD`, log in once as the agent user
+(`steamcmd +login <user>`, enter the emailed code) so the login is cached, then re-run. Other verdicts: `FAIL_STEAM_LOGIN` (wrong password / rate limit,
+not retried), `FAIL_STEAM_NOT_OWNED` (no license for the app). Tests: `python3 -I test_steam_login.py`.
+
 ## Limits
 - Windows is not tested yet. The panel lists Windows agents as experimental.
 - rsync and smokinguns installers are skipped: where they download from is a panel setting, not in the XML.
