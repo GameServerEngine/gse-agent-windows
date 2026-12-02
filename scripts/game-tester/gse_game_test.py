@@ -48,7 +48,7 @@ try:  # optional
 except Exception:  # pragma: no cover
     psutil = None
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 IS_WIN = os.name == "nt"
 HOST_OS = "windows" if IS_WIN else "linux"
 CLK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -1083,6 +1083,8 @@ def sample_resources(tracker, seconds, interval, rec):
 def collect_logs(game_root, home, since, dest, console_rel, rec):
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
+    if getattr(rec, "log_sources", None) is None:
+        rec.log_sources = {}
     cands = []
     roots = [str(game_root), str(home)]
     for root in roots:
@@ -1112,14 +1114,47 @@ def collect_logs(game_root, home, since, dest, console_rel, rec):
         try:
             size = os.path.getsize(p)
             with open(p, "rb") as f:
-                if size > 20_000_000:
-                    f.seek(-20_000_000, os.SEEK_END)
-                data = f.read()
+                head = b""
+                if size > 1_000_000:
+                    f.seek(-1_000_000, os.SEEK_END)
+                    head = f"[game tester: the first {size - 1_000_000} bytes were cut, this is the end of the file]\n".encode()
+                data = head + f.read()
             out.write_bytes(data)
             copied.append(str(out))
+            rec.log_sources[str(out)] = p
         except OSError:
             pass
     return copied
+
+
+# --------------------------------------------------------------------------- the XML must name the game's log
+LOG_EXTS = (".log", ".rpt", ".out", ".txt")
+
+
+def check_declared_log(rec, plan, game_root, sources):
+    """The game XML must say where the game writes its log (<console_log>, relative to the game folder), or the
+    panel cannot show it. Missing, or naming a file the game never wrote, is a blocker; the log files the game
+    did write are listed so the XML can be fixed."""
+    gr = str(game_root)
+    rel = (plan.get("console_log") or "").strip()
+    if rel:
+        p = os.path.join(gr, rel)
+        try:
+            ok = os.path.isfile(p) and os.path.getsize(p) > 0
+        except OSError:
+            ok = False
+        if ok:
+            rec.stage("log_declared", "pass", f"<console_log> {rel}")
+            return
+    cands = sorted({os.path.relpath(s, gr).replace(os.sep, "/") for s in sources
+                    if str(s).startswith(gr + os.sep) and str(s).lower().endswith(LOG_EXTS)} - {rel})
+    if rel:
+        code, msg = "LOG_DECLARED_MISSING", f"<console_log> says {rel} but the game did not write that file"
+    else:
+        code, msg = "LOG_NOT_DECLARED", "the game XML has no <console_log>, so the panel cannot show this game's log"
+    rec.finding("error", code, msg, evidence={"candidates": cands[:20]},
+                hint="add <console_log>path/relative/to/the/game/folder</console_log> naming the file the game writes its log to")
+    rec.stage("log_declared", "fail", msg)
 
 
 # --------------------------------------------------------------------------- one run (start + checks)
@@ -1380,6 +1415,8 @@ def test_game(xml_path, args, progress, work, report_root, port_state, sysinfo, 
                     time.sleep(2)
                     copied = collect_logs(game_root, home, since, outdir / f"game_logs_run{n}", plan.get("console_log", ""), rec)
                     run["game_logs"] = [os.path.relpath(c, outdir) for c in copied]
+                    if n == 1 and run["verdict"] == "OK":
+                        check_declared_log(rec, plan, game_root, list(getattr(rec, "log_sources", {}).values()))
                     scan = scan_logs([outdir / f"console_run{n}.log"] + [Path(c) for c in copied])
                     run["log_signatures"] = {k: {"lines": v["lines"], "files": sorted(v["files"]),
                                                   "groups": sorted(v["groups"])[:6]} for k, v in scan.items()}
@@ -1789,7 +1826,20 @@ def propose_fixes(report, xml_text, os_name, plan):
     if exe and any(exe in ln for ln in perm) and f'chmod +x "{exe}"' not in (plan.get("pre_start") or ""):
         add("chmod_exe", f"Permission denied running {exe}", f"add `chmod +x \"{exe}\"` to <pre_start>",
             lambda t: xml_edit_tag(t, os_name, "pre_start", lambda old: old.rstrip("\n") + f'\nchmod +x "{exe}"\n', cdata=True))
-    # 4. a port clash: take another block (the allocator moves on by itself)
+    # 4. the XML does not name the game's log: name the one .log file the game wrote
+    lf = finds.get("LOG_NOT_DECLARED") or finds.get("LOG_DECLARED_MISSING")
+    if lf:
+        cands = (lf.get("evidence") or {}).get("candidates", [])
+        logs = [c for c in cands if c.lower().endswith(".log")]
+        if len(logs) == 1:
+            pick = logs[0]
+            add("console_log", lf["message"], f"set <console_log> to {pick} (the only .log file the game wrote)",
+                lambda t: xml_edit_tag(t, os_name, "console_log", lambda _: pick))
+        else:
+            why = "more than one file could be the log" if cands else "the game wrote no log file"
+            add("console_log", lf["message"], "name the game's log in <console_log>; candidates: " + (", ".join(cands[:8]) or "none found"),
+                lambda t: (None, why))
+    # 5. a port clash: take another block (the allocator moves on by itself)
     if "PORT_IN_USE" in sigs:
         add("reroll_port", "the game could not bind its port", "re-test on a different port block from the assigned range")
     return fixes, text

@@ -4,7 +4,7 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased (2026-12-03)
 
-- **Game tester added (`scripts/game-tester/`):** there was no repeatable way to check that each game XML installs, starts, stops, restarts and uninstalls cleanly. `gse_game_test.py` (Python 3.8+, same file as in the Panel and the other agent) does that for one or more games and writes a report; run it by hand on the machine, or let the Panel run it from Billing > Hardware > Game tests. No agent code changed and no VERSION bump.
+- **Game tester added (`scripts/game-tester/`):** there was no repeatable way to check that each game XML installs, starts, stops, restarts and uninstalls cleanly. `gse_game_test.py` (Python 3.8+, same file as in the Panel and the other agent) does that for one or more games and writes a report; run it by hand on the machine, or let the Panel run it from Billing > Hardware > Game tests. It also fails a game whose XML does not name its log (`<console_log>`) and keeps console output and game logs in the report. No agent code changed and no VERSION bump.
 
 ## 1.13.1 (2026-12-01)
 
