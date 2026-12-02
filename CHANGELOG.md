@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## 1.13.2 (2026-12-03)
+
+- **Game tester added (`scripts/game-tester/`):** there was no repeatable way to check that each game XML installs, starts, stops, restarts and uninstalls cleanly. `gse_game_test.py` (Python 3.8+, same file as in the Panel and the other agent) does that for one or more games and writes a report; run it by hand on the machine, or let the Panel run it from Billing > Hardware > Game tests. It also fails a game whose XML does not name its log (`<console_log>`) and keeps console output and game logs in the report. No agent code changed and no VERSION bump.
+
 ## 1.13.1 (2026-12-01)
 
 - **Executables and libraries were locked even though the game XML did not list them:** every start, restart and update locked all executables and libraries of the game folder, and a locked program could not be started or loaded on Windows. Fix: the agent now locks only the files named in the game XML `<lock_files>` tag (`GSE::LockList`); the old `{LOCK_EXECUTABLES}` line from an older Panel is ignored.
