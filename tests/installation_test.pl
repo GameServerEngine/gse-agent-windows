@@ -164,6 +164,13 @@ foreach my $key ('', '.hidden', '_x', 'a/b', 'a\\b', '..', 'a..b', 'a b', 'a;b',
 my $good = "rsync://files.vpn.isaserver.net/repository/games/teeworlds/$os/";
 my ($good_key) = GSE::Installation::validate_rsync_source($good, $os);
 check(defined $good_key && $good_key eq 'teeworlds', 'valid rsync source');
+foreach my $area (qw(mods tools))
+{
+	my ($content_key) = GSE::Installation::validate_rsync_source("rsync://files.vpn.isaserver.net/repository/$area/sourcemod/$os/", $os);
+	check(defined $content_key && $content_key eq 'sourcemod', "valid rsync source in the $area area (server content)");
+}
+my ($other_area) = GSE::Installation::validate_rsync_source("rsync://files.vpn.isaserver.net/repository/backups/teeworlds/$os/", $os);
+check(!defined $other_area, 'rsync source in an area that is not games, mods or tools is refused');
 my %bad_source = (
 	'wrong host'               => "rsync://evil.example.com/repository/games/teeworlds/$os/",
 	'public mirror'            => "rsync://mirror.example.org/games/teeworlds/$os/",
@@ -188,8 +195,6 @@ my %bad_source = (
 	"other OS ($other_os)"     => "rsync://files.vpn.isaserver.net/repository/games/teeworlds/$other_os/",
 	'no OS directory'          => "rsync://files.vpn.isaserver.net/repository/games/teeworlds/",
 	'extra path below OS'      => "rsync://files.vpn.isaserver.net/repository/games/teeworlds/$os/bin/",
-	'mods tree'                => "rsync://files.vpn.isaserver.net/repository/mods/teeworlds/$os/",
-	'tools tree'               => "rsync://files.vpn.isaserver.net/repository/tools/teeworlds/$os/",
 	'repository root'          => 'rsync://files.vpn.isaserver.net/repository/',
 	'maintenance file'         => 'rsync://files.vpn.isaserver.net/repository/sources.json',
 	'hidden metadata dir'      => "rsync://files.vpn.isaserver.net/repository/games/.logs/$os/",

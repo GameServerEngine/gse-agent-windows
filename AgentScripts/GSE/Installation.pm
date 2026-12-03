@@ -23,7 +23,9 @@ use POSIX ();
 use GSE::InstallationAdapter ();
 
 use constant CONTRACT_VERSION => 1;
-use constant SOURCE_PREFIX    => 'rsync://files.vpn.isaserver.net/repository/games/';
+use constant SOURCE_PREFIX    => 'rsync://files.vpn.isaserver.net/repository/';
+# Server content (mod layers, tools) is installed over a game with the same engine, so the repository areas that may be a source are listed here.
+use constant SOURCE_AREAS     => qw(games mods tools);
 use constant PARTIAL_DIR      => '.gse-rsync-partial';
 
 # Tests change these. Seconds unless the name says otherwise.
@@ -72,7 +74,7 @@ sub validate_game_key
 	return '';
 }
 
-# Returns (key, undef) for a source that is exactly SOURCE_PREFIX<key>/<os>/ for this agent's OS.
+# Returns (key, undef) for a source that is exactly SOURCE_PREFIX<area>/<key>/<os>/ (area: games, mods or tools) for this agent's OS.
 sub validate_rsync_source
 {
 	my ($source, $os) = @_;
@@ -81,8 +83,9 @@ sub validate_rsync_source
 		if($source =~ m{[^A-Za-z0-9._/:-]});
 	my $prefix = SOURCE_PREFIX;
 	return (undef, 'rsync_source is not on the approved repository.') unless(index($source, $prefix) == 0);
-	my ($key, $source_os) = substr($source, length $prefix) =~ m{^([^/]+)/([^/]+)/\z}
-		or return (undef, 'rsync_source must be <repository>/games/<key>/<os>/ with a trailing slash.');
+	my $areas = join '|', SOURCE_AREAS;
+	my ($area, $key, $source_os) = substr($source, length $prefix) =~ m{^($areas)/([^/]+)/([^/]+)/\z}
+		or return (undef, 'rsync_source must be <repository>/<games|mods|tools>/<key>/<os>/ with a trailing slash.');
 	my $key_error = validate_game_key($key);
 	return (undef, "rsync_source key: $key_error") if($key_error ne '');
 	return (undef, 'rsync_source is for a different operating system.') unless($source_os eq $os);
