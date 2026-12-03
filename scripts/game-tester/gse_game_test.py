@@ -5,7 +5,8 @@ gse_game_test.py - GSE game server lifecycle tester (standalone, stdlib only)
 
 For every game XML (GSE server_configs format) this script:
   1. parses the XML and builds the plan for this host's OS
-  2. installs the game (SteamCMD, same directives the GSE agent uses)
+  2. installs the game (SteamCMD, same directives the GSE agent uses; rsync through the
+     agent's own installation code, GSE/Installation.pm)
   3. starts it, waits for it to listen, probes it (is it joinable?)
   4. snapshots processes, ports, CPU / RAM / disk, console + game logs
   5. stops it, waits (default 60 s), verifies no process or port is left
@@ -49,7 +50,7 @@ try:  # optional
 except Exception:  # pragma: no cover
     psutil = None
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 IS_WIN = os.name == "nt"
 HOST_OS = "windows" if IS_WIN else "linux"
 CLK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -281,6 +282,75 @@ class Recorder:
             pass
 
 
+
+# --------------------------------------------------------------------------- rsync source rules
+# The same rules as the agents' shared installation core (GSE/Installation.pm: validate_game_key,
+# validate_rsync_source, parse_protected_files). test_rsync_install.py runs one table of cases through
+# both this code and the agent's Perl, so a change in one that is not made in the other fails there.
+RSYNC_SOURCE_PREFIX = "rsync://files.vpn.isaserver.net/repository/games/"
+RSYNC_PARTIAL_DIR = ".gse-rsync-partial"
+RESERVED_KEYS = {"logs", "log", "tmp", "temp", "cache", "metadata", "meta", "maintenance"}
+RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"{n}{i}" for n in ("COM", "LPT") for i in range(1, 10)}
+
+
+def validate_game_key(key):
+    """'' when the key is a safe repository key, otherwise the reason."""
+    if not key:
+        return "Game key is empty."
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", key):
+        return "Game key must start with a letter or digit and use only letters, digits, dot, dash and underscore."
+    if ".." in key:
+        return 'Game key must not contain "..".'
+    if key.endswith("."):
+        return "Game key must not end with a dot."
+    if key.lower() in RESERVED_KEYS:
+        return "Game key is a reserved name."
+    if key.upper().split(".", 1)[0] in RESERVED_DEVICE_NAMES:
+        return "Game key is a device name."
+    return ""
+
+
+def validate_rsync_source(source, os_name):
+    """Returns (repository key, '') for exactly rsync://files.vpn.isaserver.net/repository/games/<key>/<os>/,
+    otherwise ('', reason). Userinfo, port, query, fragment, encoding, traversal and shell characters all fail
+    the character test or the shape test."""
+    if not source:
+        return "", "rsync_source is empty."
+    if re.search(r"[^A-Za-z0-9._/:-]", source):
+        return "", "rsync_source has characters that are not allowed (userinfo, port, query, fragment, encoding, shell syntax)."
+    if not source.startswith(RSYNC_SOURCE_PREFIX):
+        return "", "rsync_source is not on the approved repository."
+    m = re.fullmatch(r"([^/]+)/([^/]+)/", source[len(RSYNC_SOURCE_PREFIX):])
+    if not m:
+        return "", "rsync_source must be <repository>/games/<key>/<os>/ with a trailing slash."
+    key_error = validate_game_key(m.group(1))
+    if key_error:
+        return "", "rsync_source key: " + key_error
+    if m.group(2) != os_name:
+        return "", "rsync_source is for a different operating system."
+    return m.group(1), ""
+
+
+def parse_protected_files(text):
+    """Returns (paths, ''), or ([], reason). One relative path per line, a trailing / marks a folder."""
+    text = (text or "").replace("{NEWLINE_TOKEN}", "\n")
+    paths = []
+    for line in re.split(r"[\r\n]+", text):
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) > 240:
+            return [], f"Protected path is too long: {line}"
+        if re.search(r'[\x00-\x1f\x7f\\*?\[\]:"<>|]', line) or line.startswith("/") or "//" in line:
+            return [], f"Protected path is not safe: {line}"
+        if any(seg in (".", "..", RSYNC_PARTIAL_DIR) for seg in line.split("/")):
+            return [], f"Protected path is not safe: {line}"
+        if line not in paths:
+            paths.append(line)
+    if len(paths) > 200:
+        return [], "Too many protected paths."
+    return paths, ""
+
 # --------------------------------------------------------------------------- XML plan
 def _t(el, tag, default=""):
     if el is None:
@@ -298,6 +368,30 @@ def _raw(el, tag):
     return (c.text or "") if c is not None else ""
 
 
+def add_rsync_fields(plan, root, blk, os_name):
+    """Only the ACTIVE installer counts, the way the panel resolves it. A rsync definition reads rsync_source and
+    rsync_protect (the platform block overrides the root) and ignores the Steam fields the root may still carry.
+    Any other installer ignores an inherited rsync_source and rsync_protect. Raises ValueError for a bad source."""
+    if plan["installer"] != "rsync":
+        return
+    for m in plan["mods"]:
+        for field in ("installer_name", "installer_login", "betaname", "betapwd"):
+            m[field] = ""
+    source = _t(blk, "rsync_source") or _t(root, "rsync_source")
+    key, error = validate_rsync_source(source, os_name)
+    if error:
+        raise ValueError(error)
+    protect_text = _raw(blk, "rsync_protect")
+    if not protect_text.strip():
+        protect_text = _raw(root, "rsync_protect")
+    paths, error = parse_protected_files(protect_text)
+    if error:
+        raise ValueError(error)
+    plan["rsync_source"] = source
+    plan["rsync_key"] = key
+    plan["rsync_protect"] = paths
+
+
 def load_plan(xml_path, os_name, mod_key=None):
     root = ET.parse(str(xml_path)).getroot()
     if root.tag != "game_config":
@@ -311,6 +405,9 @@ def load_plan(xml_path, os_name, mod_key=None):
         "installer": _t(root, "installer"),
         "max_players": int(_t(root, "max_user_amount", "0") or 0),
         "os": os_name,
+        "rsync_source": "",
+        "rsync_key": "",
+        "rsync_protect": [],
     }
     if not plan["game_key"]:
         raise ValueError("missing <game_key>")
@@ -340,6 +437,7 @@ def load_plan(xml_path, os_name, mod_key=None):
     plan["arch"] = blk.get("arch", "")
     if _t(blk, "installer"):
         plan["installer"] = _t(blk, "installer")
+    add_rsync_fields(plan, root, blk, os_name)
     # Newer XMLs keep these inside <linux>/<windows>; older (OGP-style) XMLs keep them at the root.
     plan["exe"] = _t(blk, "exe") or _t(root, "exe")
     plan["exe_location"] = (_t(blk, "exe_location") or _t(root, "exe_location")).strip("/\\")
@@ -347,6 +445,7 @@ def load_plan(xml_path, os_name, mod_key=None):
     plan["env"] = (_raw(blk, "environment_variables") or _raw(root, "environment_variables")).strip()
     plan["pre_start"] = (_raw(blk, "pre_start") or _raw(root, "pre_start")).strip()
     plan["post_install"] = (_raw(blk, "post_install") or _raw(root, "post_install")).strip()
+    plan["pre_install"] = (_raw(blk, "pre_install") or _raw(root, "pre_install")).strip()
     plan["control_protocol"] = _t(blk, "control_protocol") or _t(root, "control_protocol")
     cl = None
     for el in list(blk.iter("console_log")) + list(root.iter("console_log")):
@@ -1030,6 +1129,225 @@ def install_copy(plan, game_root, rec):
     return {"seconds": 0, "attempts": 1, "tool": "copy"}
 
 
+# The agent's own installation code (GSE/Installation.pm, the same file in the Linux and the Windows agent)
+# does the whole rsync install: validation, the rsync arguments, retries, protected paths, post-install only after
+# a good transfer, payload checks and the status record. This small Perl entry only configures the adapter, hands
+# the request over exactly as the start_rsync_install_v2 RPC does (accept_job) and runs the job in this process
+# (run_job, the body of the agent's detached worker), then writes the final status record as JSON.
+RSYNC_INSTALL_PERL = r"""
+use strict;
+use warnings;
+use JSON::PP ();
+
+my ($lib_dir, $job_file) = @ARGV;
+sub slurp { open(my $fh, '<', $_[0]) or die "$_[0]: $!\n"; local $/; my $text = <$fh>; close($fh); return $text; }
+my $job = JSON::PP->new->decode(slurp($job_file));
+unshift @INC, $lib_dir;
+require GSE::Installation;
+require GSE::InstallationAdapter;
+
+my %settings = (run_dir => $job->{run_dir});
+$settings{rsync_binary} = $job->{rsync_binary} if(defined $job->{rsync_binary} && $job->{rsync_binary} ne '');
+GSE::InstallationAdapter::configure(%settings);
+
+my %request = %{ $job->{request} };
+my ($accepted, $code, $message) = GSE::Installation::accept_job(%request);
+my $result;
+if(!$accepted)
+{
+	$result = { accepted => JSON::PP::false, error_code => $code, error_message => $message };
+}
+else
+{
+	$SIG{TERM} = sub { $accepted->{terminated} = 1; };    # the worker's own TERM handling: stop rsync, record it
+	GSE::Installation::run_job($accepted);
+	my ($record, $error) = GSE::Installation::read_status($request{home_id}, $accepted->{id});
+	$result = { accepted => JSON::PP::true, status => $record, error_message => $error };
+}
+open(my $out, '>', $job->{result_file}) or die "$job->{result_file}: $!\n";
+print {$out} JSON::PP->new->canonical->encode($result);
+close($out);
+"""
+
+# Phases of the agent's job, in order (see docs/features/unified-game-installation.md).
+RSYNC_SETUP_PHASES = ("accepted", "prepare_destination", "unlock_files")
+RSYNC_DOWNLOAD_PHASES = ("repository_check", "rsync")
+RSYNC_LATE_PHASES = ("permissions", "restore_protection")
+
+
+def find_agent_lib(args):
+    """The folder that holds GSE/Installation.pm: --agent-dir, GSE_AGENT_DIR, the agent this script sits in
+    (scripts/game-tester/ is two levels below the agent folder; the Windows agent keeps it in AgentScripts/),
+    then any agent folder one or two levels under the home directory. None when there is none."""
+    here = Path(__file__).resolve().parent
+    bases = [getattr(args, "agent_dir", None), os.environ.get("GSE_AGENT_DIR")] + list(here.parents)[:3]
+    home = Path.home()
+    bases += sorted(home.glob("*"))
+    bases += sorted(home.glob("*/*"))
+    for base in bases:
+        if not base:
+            continue
+        for lib in (Path(base), Path(base) / "AgentScripts"):
+            if (lib / "GSE" / "Installation.pm").is_file():
+                return lib
+    return None
+
+
+def rsync_outcome(result, has_post_install):
+    """Turns the agent's final installation record into the report stages. Pure function, no I/O.
+    Returns {"stages": [(name, result, detail), ...], "verdict": None or "FAIL_*"/"SKIPPED_*", "message": str,
+    "error_code": str}.
+    download = the transfer finished, payload = files and the expected executable are there,
+    post_install = the XML's script ran and exited 0. A stage that was never reached is 'skip'."""
+    stages = {}
+
+    def put(name, res, detail=""):
+        stages[name] = (name, res, detail)
+
+    def finish(verdict, message, code=""):
+        for name in ("download", "payload", "post_install"):
+            if name not in stages:
+                put(name, "skip", "not run: " + (message or "an earlier step failed"))
+        return {"stages": list(stages.values()), "verdict": verdict, "message": message, "error_code": code}
+
+    if not result:
+        return finish("FAIL_INSTALL", "the agent installation code returned no result")
+    if not result.get("accepted"):
+        code, message = result.get("error_code") or "rejected", result.get("error_message") or ""
+        if code == "rsync_missing":
+            return finish("SKIPPED_NO_RSYNC", message, code)
+        put("download", "fail", f"the agent refused the request ({code}): {message}")
+        return finish("FAIL_INSTALL", f"the agent refused the request ({code}): {message}", code)
+    st = result.get("status") or {}
+    state, phase, code = st.get("state", ""), st.get("phase", ""), st.get("error_code") or ""
+    message = f"{code or state}: {st.get('error_message') or ''}".strip(": ")
+    transferred = f"{human_bytes(st.get('bytes_transferred'))} transferred, attempt {st.get('attempt')}"
+    post_ok = ("pass", "post-install script exited 0") if has_post_install else ("skip", "the XML has no <post_install>")
+    if state == "completed":
+        put("download", "pass", "rsync finished, " + transferred)
+        put("payload", "pass", "files installed and the executable is present")
+        put("post_install", *post_ok)
+        return finish(None, "")
+    if phase in RSYNC_SETUP_PHASES:
+        put("install_setup", "fail", message)
+        return finish("FAIL_INSTALL_SETUP", message, code)
+    if phase == "pre_install":
+        put("pre_install", "fail", message)
+        return finish("FAIL_PRE_INSTALL", message, code)
+    if phase in RSYNC_DOWNLOAD_PHASES:
+        put("download", "fail", message + (f" (rsync exit {st.get('exit_code')})" if st.get("exit_code") is not None else ""))
+        return finish("FAIL_DOWNLOAD", message, code)
+    put("download", "pass", "rsync finished, " + transferred)
+    if phase == "verify_payload":
+        put("payload", "fail", message)
+        return finish("FAIL_PAYLOAD", message, code)
+    if phase == "post_install":
+        put("post_install", "fail", message)
+        return finish("FAIL_POST_INSTALL", message, code)
+    put("post_install", *post_ok)
+    if phase == "verify_runtime":
+        put("payload", "fail", message)
+        return finish("FAIL_PAYLOAD", message, code)
+    put("install_finish", "fail", message)
+    return finish("FAIL_INSTALL_FINISH", message, code)
+
+
+def wait_for_perl(proc, deadline, state_dir, progress, home_id):
+    """Waits for the installer entry, passing the job's phase to the progress file. Stops it politely at the time limit."""
+    while proc.poll() is None:
+        if time.time() > deadline:
+            proc.terminate()
+            try:
+                proc.wait(30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return False
+        time.sleep(1)
+        for status_file in state_dir.glob(f"installations/home_{home_id}/*/status.json"):
+            with contextlib.suppress(Exception):
+                st = json.loads(status_file.read_text())
+                progress.update(install_state=st.get("state"), install_phase=st.get("phase"), install_percent=st.get("progress_percent"))
+    return True
+
+
+def install_rsync(plan, work, home, game_root, args, fakehome, outdir, rec, progress, install_mode="install"):
+    """Installs through GSE::Installation (the agent's code), then reports download, payload and post-install
+    separately. No SteamCMD fallback: a failed rsync install stays a failure."""
+    lib = find_agent_lib(args)
+    if not lib:
+        rec.stage("download", "skip", "the agent installation code (GSE/Installation.pm) was not found")
+        raise StageFail("SKIPPED_NO_AGENT_CODE", "GSE/Installation.pm was not found; give --agent-dir or set GSE_AGENT_DIR (the agent must have the installation contract: agent_version reports install_contract)")
+    perl = shutil.which("perl")
+    if not perl:
+        rec.stage("download", "skip", "perl was not found")
+        raise StageFail("SKIPPED_NO_PERL", "perl is needed to run the agent installation code")
+    home_id = 1   # one isolated state folder per test game, so one number is enough
+    state_dir = Path(work) / "install_state" / plan["game_key"]
+    shutil.rmtree(state_dir, ignore_errors=True)
+    state_dir.mkdir(parents=True)
+    exe_in_gamefiles = "/".join(x for x in (plan["exe_location"], plan["exe"]) if x)
+    ctx = {"GAME_HOME_DIR": game_root, "MANAGEMENT_HOME_DIR": home}
+    job = {"run_dir": str(state_dir), "rsync_binary": getattr(args, "rsync_binary", None) or "", "result_file": str(state_dir / "result.json"),
+           "request": {"home_id": home_id, "management_home": str(home), "game_key": plan["rsync_key"],
+                       "rsync_source": plan["rsync_source"], "exec_folder_path": plan["exe_location"], "exec_path": exe_in_gamefiles,
+                       "precmd": resolve_tokens(plan.get("pre_install", ""), ctx), "postcmd": resolve_tokens(plan.get("post_install", ""), ctx),
+                       "files_to_lock_unlock": "", "protected_files": "\n".join(plan["rsync_protect"]), "install_mode": install_mode}}
+    (state_dir / "job.json").write_text(json.dumps(job))
+    (state_dir / "entry.pl").write_text(RSYNC_INSTALL_PERL)
+    t0 = time.time()
+    with open(Path(outdir) / "install_rsync_entry.log", "ab") as entry_log:
+        proc = subprocess.Popen([perl, str(state_dir / "entry.pl"), str(lib), str(state_dir / "job.json")], stdout=entry_log, stderr=entry_log,
+                                stdin=subprocess.DEVNULL, env=dict(os.environ, HOME=str(fakehome)))
+        in_time = wait_for_perl(proc, t0 + args.install_timeout, state_dir, progress, home_id)
+    seconds = round(time.time() - t0, 1)
+    result = None
+    with contextlib.suppress(Exception):
+        result = json.loads((state_dir / "result.json").read_text())
+    for log in state_dir.rglob("install.log"):
+        shutil.copy(log, Path(outdir) / "install_rsync.log")
+    if result:
+        write_json(Path(outdir) / "install_rsync_status.json", result)
+    shutil.rmtree(state_dir, ignore_errors=True)
+    outcome = rsync_outcome(result, bool(plan.get("post_install")))
+    for name, res, detail in outcome["stages"]:
+        rec.stage(name, res, detail)
+    if not in_time:
+        outcome["message"] = f"stopped after {args.install_timeout}s: " + outcome["message"]
+    if outcome["error_code"] == "executable_missing":
+        exe_path = Path(game_root) / exe_in_gamefiles
+        rec.finding("error", "MISSING_EXE", f"{exe_path.relative_to(home)} does not exist after install",
+                    evidence={"candidates": find_exe_candidates(game_root, plan["exe"])},
+                    hint="Fix <exe>/<exe_location> in the XML; candidates found by name are listed.")
+    if outcome["verdict"]:
+        if not outcome["verdict"].startswith("SKIPPED"):
+            rec.finding("error", "INSTALL_FAILED", outcome["message"], hint="See install_rsync.log (the agent's job log).")
+        raise StageFail(outcome["verdict"], outcome["message"])
+    st = result["status"]
+    return {"seconds": seconds, "attempts": st.get("attempt") or 1, "tool": "rsync", "installation_id": st.get("installation_id"),
+            "bytes_transferred": st.get("bytes_transferred"), "install_mode": install_mode, "rsync_source": plan["rsync_source"],
+            "protected_paths": len(plan["rsync_protect"])}
+
+
+MILESTONES = (("download", ("download",)), ("payload_validation", ("payload",)), ("post_install", ("post_install",)),
+              ("dedicated_server_startup", ("start1", "start2")), ("query_response", ("joinable1", "joinable2")),
+              ("clean_shutdown", ("stop1", "stop2")))
+
+
+def build_milestones(stages):
+    """The six things a rsync test reports separately (spec section 25), each pass, warn, fail, skip or not_run.
+    A passing download says nothing about the game: startup, query and shutdown have their own entries."""
+    out = {}
+    for name, keys in MILESTONES:
+        found = [stages[k] for k in keys if k in stages]
+        if not found:
+            out[name] = {"result": "not_run", "detail": ""}
+            continue
+        results = [f["result"] for f in found]
+        worst = "fail" if "fail" in results else "warn" if "warn" in results else "skip" if "skip" in results else "pass"
+        out[name] = {"result": worst, "detail": "; ".join(f["detail"] for f in found if f["detail"])}
+    return out
+
+
 def run_post_install(plan, game_root, home, fakehome, outdir, rec):
     body = plan.get("post_install", "").strip()
     if not body:
@@ -1448,9 +1766,8 @@ def test_game(xml_path, args, progress, work, report_root, port_state, sysinfo, 
             inst_kind = plan["installer"]
             if not inst_kind:
                 raise StageFail("SKIPPED_NO_INSTALLER", "XML defines no installer (the panel cannot install it; files must be uploaded)")
-            if inst_kind not in ("steamcmd", "copy"):
-                raise StageFail("SKIPPED_INSTALLER_UNSUPPORTED",
-                                f"installer '{inst_kind}' is not automated (rsync source / custom installer is a panel setting, not in the XML)")
+            if inst_kind not in ("steamcmd", "copy", "rsync"):
+                raise StageFail("SKIPPED_INSTALLER_UNSUPPORTED", f"installer '{inst_kind}' is not automated (steamcmd, copy and rsync are)")
         if args.dry_run:
             verdict = "DRY_RUN"
         else:
@@ -1485,18 +1802,24 @@ def test_game(xml_path, args, progress, work, report_root, port_state, sysinfo, 
                 with rec.phase("install") as ph:
                     if plan["installer"] == "steamcmd":
                         inst = install_steam(plan, game_root, args, fakehome, outdir, rec)
+                    elif plan["installer"] == "rsync":
+                        # the agent's installation code runs <post_install> itself, and only after a good transfer
+                        inst = install_rsync(plan, work, home, game_root, args, fakehome, outdir, rec, progress)
                     else:
                         inst = install_copy(plan, game_root, rec)
-                    run_post_install(plan, game_root, home, fakehome, outdir, rec)
+                    if plan["installer"] != "rsync":
+                        run_post_install(plan, game_root, home, fakehome, outdir, rec)
                     inst["disk_bytes"] = dir_size(game_root)
                     inst["disk_free_delta_bytes"] = disk_before - disk_free(work)
                     report["install"] = inst
                     ph["detail"] = f"{human_bytes(inst['disk_bytes'])} in {inst['seconds']}s"
-                rec.stage("install", "pass", report["install"].get("tool", ""))
+                if plan["installer"] != "rsync":
+                    rec.stage("install", "pass", report["install"].get("tool", ""))
             except StageFail as e:
-                rec.stage("install", "skip" if e.verdict.startswith("SKIPPED") else "fail", e.msg)
-                if not e.verdict.startswith("SKIPPED"):
-                    rec.finding("error", "INSTALL_FAILED", e.msg, hint="See install_steamcmd.log.")
+                if plan["installer"] != "rsync":   # install_rsync records its own stages and findings
+                    rec.stage("install", "skip" if e.verdict.startswith("SKIPPED") else "fail", e.msg)
+                    if not e.verdict.startswith("SKIPPED"):
+                        rec.finding("error", "INSTALL_FAILED", e.msg, hint="See install_steamcmd.log.")
                 raise
 
             exe_path = Path(run_dir) / plan["exe"]
@@ -1668,6 +1991,8 @@ def test_game(xml_path, args, progress, work, report_root, port_state, sysinfo, 
     report["stops"] = stops
     report["verdict"] = verdict
     report["stages"] = rec.stages
+    if plan_installer_is_rsync(report):
+        report["milestones"] = build_milestones(rec.stages)
     report["findings"] = rec.findings
     report["phases"] = rec.phases
     report["finished"] = iso()
@@ -1678,6 +2003,10 @@ def test_game(xml_path, args, progress, work, report_root, port_state, sysinfo, 
 
 
 # --------------------------------------------------------------------------- reports
+def plan_installer_is_rsync(report):
+    return (report.get("plan") or {}).get("installer") == "rsync"
+
+
 def render_markdown(r):
     L = []
     a = L.append
@@ -1696,6 +2025,16 @@ def render_markdown(r):
     for k, v in r.get("stages", {}).items():
         a(f"| {k} | {v['result']} | {v['detail']} |")
     a("")
+    ms = r.get("milestones")
+    if ms:
+        a("## Milestones (each one is reported on its own)")
+        a("A finished download is not a working game: only startup, a query answer and a clean shutdown show that.")
+        a("")
+        a("| milestone | result | detail |")
+        a("|---|---|---|")
+        for k, v in ms.items():
+            a(f"| {k} | {v['result']} | {v['detail']} |")
+        a("")
     rc = r.get("run_config")
     if rc:
         a("## How it was run")
@@ -1771,7 +2110,7 @@ def render_markdown(r):
         a(f"| {p['name']} | {p['status']} | {p.get('seconds')} | {p.get('detail', '')} |")
     a("")
     a("Files in this folder: `report.json` (everything, machine readable), `timeline.log`, `console_run1.log`, "
-      "`console_run2.log`, `game_logs_run1/`, `game_logs_run2/`, `install_steamcmd.log`, `serverStart.sh`, `ldd.txt`, `game.xml`.")
+      "`console_run2.log`, `game_logs_run1/`, `game_logs_run2/`, `install_steamcmd.log` (rsync: `install_rsync.log`, `install_rsync_status.json`), `serverStart.sh`, `ldd.txt`, `game.xml`.")
     return "\n".join(L) + "\n"
 
 
@@ -2055,6 +2394,10 @@ def main(argv=None):
     ap.add_argument("--work-dir", default=os.path.expanduser("~/gse-gametest/work"))
     ap.add_argument("--report-dir", default=os.path.expanduser("~/gse-gametest/reports"))
     ap.add_argument("--steamcmd", default=None, help="path to steamcmd.sh (default: download into work dir)")
+    ap.add_argument("--agent-dir", default=None,
+                    help="folder of the GSE agent whose installation code runs rsync installs (default: GSE_AGENT_DIR, the agent this script is in, any agent folder under the home directory)")
+    ap.add_argument("--rsync-binary", default=None,
+                    help="rsync program for rsync installs (default: the agent's own, /usr/bin/rsync). Tests point it at a wrapper that maps the repository to a local folder")
     ap.add_argument("--ip", default="auto")
     ap.add_argument("--port-range", default=f"{DEFAULT_PORT_RANGE[0]}-{DEFAULT_PORT_RANGE[1]}",
                     help="range the game port is assigned from, like the panel does (default 28000-28100)")
@@ -2111,8 +2454,9 @@ def main(argv=None):
         for f in files:
             try:
                 p = load_plan(f, args.os)
+                source = f" rsync={p['rsync_key']}" if p["installer"] == "rsync" else ""
                 state = ("NO_OS_BLOCK" if p.get("os_missing") else "NO_INSTALLER" if not p["installer"]
-                         else f"ok installer={p['installer']} app={(p['mod'] or {}).get('installer_name', '') or '-'} exe={p['exe']}")
+                         else f"ok installer={p['installer']} app={(p['mod'] or {}).get('installer_name', '') or '-'} exe={p['exe']}{source}")
             except Exception as e:
                 state = f"INVALID {e}"
             print(f"{f.stem:28} {state}")

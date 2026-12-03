@@ -127,6 +127,10 @@ One relative path per line; blank lines ignored; at most 200. A trailing `/` mar
 
 `tests/installation_test.pl` (220 checks, REQUIRES-WINDOWS lines printed, not counted) runs the same core with this Windows adapter against a local fixture; the Windows hooks in `agent_core.pl` are replaced by recording hooks. `AgentScripts/agent_core.pl` was syntax-checked with stub config modules.
 
+## Game tester (tester 1.4.0)
+
+`scripts/game-tester/gse_game_test.py` installs rsync games by running this agent's `GSE/Installation.pm` (`accept_job` and the run loop of `start_rsync_install_v2`) in a small perl entry, so it does not carry its own rsync logic. `load_plan()` reads `rsync_source` and `rsync_protect` only when the platform's active installer is `rsync`; the source is checked with the spec 17.1 rules. Reports list six milestones (download, payload validation, post-install, dedicated server startup, query response, clean shutdown); a milestone never reached is `not_run`. Tests: `scripts/game-tester/test_rsync_install.py` (32 tests, local rsync fixture, no network). Linux and Windows copies of the tester are byte-identical. Not verified: the Windows adapter on Windows, the hooks (sudo, chattr, ownership) that run only inside the agent, and any install from the real file server.
+
 ## Checkpoints (append only)
 
 ### 2026-12-03 07:55 UTC, Claude, Windows agent: implementation finished, not committed yet
@@ -143,3 +147,7 @@ One relative path per line; blank lines ignored; at most 200. A trailing `/` mar
 - Not done: Windows run of the REQUIRES-WINDOWS items; a real transfer from the file server; panel integration (Phase 3).
 - Next action: commit this phase (`Phase 2: native rsync install RPC (v2)`), then Phase 3 in the panel; then run the Windows items on a Windows test host before any Phase 4 pilot.
 - 08:10 UTC: found that the agent's Frontier forking server sets SIGCHLD to IGNORE, which breaks waitpid in the detached worker; the core now restores DEFAULT in start_job and in the worker, and the test runs the detached cases with SIGCHLD ignored (it fails 7 checks without the fix). Core hash file updated in both repos.
+
+### 2026-12-03 10:10 UTC, Claude, game tester 1.4.0
+
+Tester work finished and committed after the CLI session stopped on the usage limit. Tests run here: test_rsync_install.py 32 OK, installation_test.pl 220 passed 0 failed, the other suites at baseline.
