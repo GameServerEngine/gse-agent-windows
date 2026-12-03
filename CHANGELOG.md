@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## Unreleased
+
+- **Game prerequisite manifest:** `game-prereqs.json` (copied from the panel master) lists the Windows runtimes older Arma games need (Visual C++ 2010 SP1 x86, Visual C++ 2013 x86/x64, DirectX June 2010) with registry/file checks and silent-install commands. `Check-GamePrereqs.ps1` checks them, and with `-Install -StageDir` installs missing ones from staged installers after verifying the sha256. Not yet run on a Windows host.
+
 ## 1.13.3 (2026-12-03)
 
 - **Game tester can log in to Steam (`scripts/game-tester/`, tester 1.3.0):** Steam apps that refuse anonymous logins (Arma 3, BrainBread 2 and others) were skipped as "needs login". The tester now takes the Steam account through `--steam-cred-file` (or `GSE_STEAM_USER` / `GSE_STEAM_PASS` / `GSE_STEAM_GUARD`), tries anonymous first and uses the account only when Steam refuses, reuses the agent's own SteamCMD login, and removes the account from every log and report. New verdicts `FAIL_STEAM_GUARD`, `FAIL_STEAM_LOGIN`, `FAIL_STEAM_NOT_OWNED`. No agent code change.
