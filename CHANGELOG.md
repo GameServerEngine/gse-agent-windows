@@ -4,6 +4,8 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased
 
+- **Native rsync install, contract v2 (`start_rsync_install_v2`, `installation_status`, `installation_cancel`):** the old rsync install ran `--copy-links --update` through a shell, shared one log between jobs, ran post-install even when rsync failed, and answered "started" for a job that later failed. The new calls take the management home and game key, check the source (`rsync://files.vpn.isaserver.net/repository/games/<key>/<os>/` only), run rsync as an argument list with safe flags and no delete, stop at the first failed step, keep customer files named in `protected_files`, retry transient network failures, write a per-job status and log in the agent folder, and can be cancelled without touching game servers. `agent_version` now reports `rsync_install_v2` and `install_contract`. Shared code `GSE/Installation.pm` (same file as the Linux agent); tests in `tests/installation_test.pl`. The old `start_rsync_install`, `rsync_progress` and `stop_update` are unchanged. Not used by the panel yet; the junction, ACL and Cygwin parts have not run on a Windows host. See `docs/features/unified-game-installation.md`.
+
 - **Game prerequisite manifest:** `game-prereqs.json` (copied from the panel master) lists the Windows runtimes older Arma games need (Visual C++ 2010 SP1 x86, Visual C++ 2013 x86/x64, DirectX June 2010) with registry/file checks and silent-install commands. `Check-GamePrereqs.ps1` checks them, and with `-Install -StageDir` installs missing ones from staged installers after verifying the sha256. Not yet run on a Windows host.
 
 ## 1.13.3 (2026-12-03)
