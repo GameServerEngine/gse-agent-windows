@@ -1,0 +1,46 @@
+name: "Bug report"
+description: "Report a reproducible problem with GSE Windows Agent"
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## GSE Windows Agent | Bug report
+        For questions and general help, visit [GSE Community](https://github.com/orgs/GameServerEngine/discussions). Public reports must not contain credentials or customer information.
+  - type: input
+    id: version
+    attributes:
+      label: "Agent version"
+      placeholder: "Version, build or commit (if known)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: "Windows and Cygwin version"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the actual and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ..."
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots and logs
+      description: Attach screenshots or sanitized logs if available.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Public report
+      options:
+        - label: I have removed secrets and private customer information.
+          required: true
