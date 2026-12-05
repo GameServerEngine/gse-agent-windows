@@ -69,3 +69,7 @@ Open work for this repo. Types: todo, issue, goal, need. One row per item; never
 | 61 | need | The release workflow does not run any test in tests/. Add a step that runs tests/installation_test.pl and the other suites. | open | Claude | |
 | 62 | todo | Game tester 1.4.0: rsync installs through the agent installation code (load_plan reads rsync_source/rsync_protect, six report milestones, scripts/game-tester/test_rsync_install.py 32 tests). Verified on Linux; the panel copy under modules/billing/tools/game-tester/ must be synced. | done | Claude | |
 | 63 | need | Run the tester rsync install against the real file server on game4 (Linux) and game3 (Windows, as the gameserver account) for Teeworlds and Urban Terror; the Windows side of Installation.pm (Cygwin rsync, junctions, ACLs) has never run on Windows. | open | Claude | |
+| 64 | issue | Windows file lock denied (W) and stopped games from starting (exit code 5). Fixed in 1.14.0: lock denies (WD,AD,WEA,WA) after removing old deny entries (GSE/FileLock.pm). | done | Claude | |
+| 65 | todo | Start check for blocking deny entries, failure reason with launcher exit code (GameManager.pm, shared), start_blocked_reason in agent_core.pl. | done | Claude | |
+| 66 | todo | Read-only RPC diagnose_home on both agents (GSE/Diagnose.pm shared, DiagnoseWin.pm, tests/diagnose_test.pl). | done | Claude | |
+| 67 | need | Deploy to game3 and start server 52 from the panel; check the deny entries are healed (icacls shows (DENY)(W) only from the new explicit rights) and the game starts | open | | |

@@ -2,6 +2,13 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## 1.14.0 (2026-12-05)
+
+- **A game server could not start because its locked file denied too much (exit code 5, "Access is denied"):** the Windows file lock denied `(W)`, which also carries read-control and synchronize rights, so Windows refused to start a locked program. Tested on game3 with copies of `whoami.exe`: deny `(W)`, `(W,D)` and `(WD,AD,WEA,WA,D)` stop the program, deny `(WD,AD,WEA,WA)` lets it start while append and replace stay denied. The lock now removes old deny entries of the account first (this heals files locked by older agents) and then denies exactly `(WD,AD,WEA,WA)`. Delete still works through the folder (accepted for now).
+- **A start was not checked for blocking deny entries:** before launching, the agent reads `icacls` for the game program and every file of the lock list; a deny entry of the agent account that blocks read or execute is logged and removed, the correct lock is applied again, and only if that fails the start stops with "start blocked: <file> denies execute for <account>".
+- **A failed start did not say why:** the reason was only "Failed to Start: max restarts reached". Now it is "FAILED: launcher exit code 5 (access denied)" (2 and 3: file not found, other codes: the number).
+- **New read-only RPC `diagnose_home(home_id)`:** the panel could not see why a home does not start. The agent now answers with status, logs and stale flags, the last 40 agent log lines of the home (passwords hidden), blocking deny entries, ports and owners, game processes, memory, disk and findings with fix hints (`GSE/Diagnose.pm`, `GSE/DiagnoseWin.pm`, `tests/diagnose_test.pl`).
+
 ## Unreleased
 
 - **Game tester 1.4.0: native rsync installs (`scripts/game-tester/`):** the tester skipped every game that installs through rsync, because the source was a panel setting. It now reads `rsync_source` and `rsync_protect` from the XML (only for a platform whose active installer is rsync; inherited Steam fields are ignored there and the other way round), checks the source with the same rules as the agent, and installs through the agent's own `GSE/Installation.pm`, so flags, validation, protected files and the state machine are the ones the panel's install runs. A failed rsync stays a failure (no SteamCMD fallback) and the post-install script runs only after a verified transfer. Reports now record download, payload validation, post-install, startup, query and clean shutdown separately; a finished download is never reported as a working game. SteamCMD and copy installs behave as before. Tester version only; the agent version is unchanged.
