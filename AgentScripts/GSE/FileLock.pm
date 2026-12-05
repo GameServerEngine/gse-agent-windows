@@ -72,11 +72,18 @@ sub icacls_blocking_denies {
 }
 
 # True when the icacls account name ("GAME3\gameserver" or "gameserver") is the agent account.
+# A name with a domain only matches when the domain is the same (or, when the agent account has no domain,
+# when it is this computer), so OTHERHOST\gameserver is not mistaken for the local account.
 sub _is_account {
 	my ($who, $account) = @_;
-	$who =~ s/^.*\\//;
-	$account =~ s/^.*\\//;
-	return lc($who) eq lc($account);
+	my ($who_domain, $who_name) = $who =~ /^(?:(.*)\\)?([^\\]+)$/;
+	my ($acc_domain, $acc_name) = $account =~ /^(?:(.*)\\)?([^\\]+)$/;
+	return 0 unless defined $who_name && defined $acc_name && lc($who_name) eq lc($acc_name);
+	return 1 unless defined $who_domain && $who_domain ne '';
+	my $expected = (defined $acc_domain && $acc_domain ne '') ? $acc_domain : ($ENV{COMPUTERNAME} || '');
+	return 1 if $expected eq '';
+	return lc($who_domain) eq lc($expected) ? 1 : 0;
 }
+
 
 1;
