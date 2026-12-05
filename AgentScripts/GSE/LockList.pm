@@ -12,7 +12,7 @@ use warnings;
 use Exporter 'import';
 use Cwd qw(abs_path);
 
-our @EXPORT_OK = qw(build_lock_list safe_relative_lock_path EXECUTABLES_TOKEN);
+our @EXPORT_OK = qw(build_lock_list safe_relative_lock_path EXECUTABLES_TOKEN save_lock_list load_lock_list);
 
 use constant EXECUTABLES_TOKEN => '{LOCK_EXECUTABLES}';
 
@@ -68,6 +68,31 @@ sub build_lock_list {
 		push @list, $relative;
 	}
 	return @list;
+}
+
+# The locked files of a home are kept in one agent-owned file (one relative path per line), so the start check and
+# diagnose_home know which files the lock list covers. An empty list (unlock) removes the file.
+sub save_lock_list {
+	my ($file, @relative_paths) = @_;
+	return unless defined $file;
+	if (!@relative_paths) {
+		unlink $file;
+		return;
+	}
+	(my $folder = $file) =~ s{/[^/]*$}{};
+	mkdir $folder unless -d $folder;
+	open(my $fh, '>', $file) or return;
+	print $fh "$_\n" foreach @relative_paths;
+	close($fh);
+}
+
+# The saved list again, checked once more with build_lock_list. Empty when nothing was saved.
+sub load_lock_list {
+	my ($file, $homedir, $os) = @_;
+	return () unless defined $file && open(my $fh, '<', $file);
+	my @lines = <$fh>;
+	close($fh);
+	return build_lock_list($homedir, join('', @lines), $os);
 }
 
 1;

@@ -73,9 +73,11 @@ use Sys::Hostname qw(hostname);
 use File::Spec;
 use POSIX ();
 use GSE::HomeAcl qw(plan_for_home);
-use GSE::FileLock qw(lock_icacls_commands);
+use GSE::FileLock qw(lock_icacls_commands icacls_blocking_denies);
 use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Linux agent)
-use GSE::LockList qw(build_lock_list);
+use GSE::Diagnose ();    # read-only home check, shared with the Linux agent
+use GSE::DiagnoseWin ();  # the Windows part of it
+use GSE::LockList qw(build_lock_list save_lock_list load_lock_list);
 use GSE::Installation ();        # native rsync install, contract v2 (same file as the Linux agent)
 use GSE::InstallationAdapter (); # the Windows half of it: ACLs, locks, process termination
 use GSE::FtpAccounts qw(ftp_account_command);
@@ -694,6 +696,7 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 diag_capabilities			=> \&diag_capabilities,
 				 diag_run					=> \&diag_run,
 				 lock_additional_files			=> \&lock_additional_files,
+				 diagnose_home					=> \&diagnose_home,
 				 agent_resource_snapshot			=> \&agent_resource_snapshot,
 				 agent_hardware_inventory			=> \&agent_hardware_inventory,
 				 container_capabilities			=> \&container_capabilities,
@@ -1339,6 +1342,7 @@ sub gm {
 		child_pids      => \&GameManagerWin::child_pids,
 		kill_pid        => \&GameManagerWin::kill_pid,
 		launch          => sub { my ($cmd, $wd, $opt) = @_; return GameManagerWin::launch($cmd, $wd, $opt); },
+		pre_start_check => \&start_blocked_reason,
 		log             => sub { logger($_[0]); },
 		report_event    => \&queue_agent_event,   # state changes go to the panel as agent events
 		startup_timeout => 300,   # 5 minutes from launch; a server's start_timeout overrides it
@@ -4629,10 +4633,12 @@ sub apply_lock_list
 	my ($homedir, $files, $action) = @_;
 	$files =~ s/{NEWLINE_TOKEN}/\n/g;
 	$files = replace_Env_Vars("", "", $homedir, $files);
-	foreach my $relative (build_lock_list($homedir, $files, 'windows'))
+	my @relative_paths = build_lock_list($homedir, $files, 'windows');
+	foreach my $relative (@relative_paths)
 	{
 		lock_one_file("$homedir/$relative", $action);
 	}
+	remember_lock_list($homedir, $action eq 'lock' ? @relative_paths : ());
 }
 
 sub lock_one_file
@@ -4641,12 +4647,191 @@ sub lock_one_file
 	return unless(-e $path);
 	my $windows_path = agent_win_path($path);
 	return if($windows_path eq "");
+	run_lock_commands($windows_path, $action);
+}
 
+sub run_lock_commands
+{
+	my ($windows_path, $action) = @_;
 	foreach my $arguments (lock_icacls_commands($windows_path, USER_RUNNING_SCRIPT, $action))
 	{
 		my $status = system('icacls', @$arguments);
 		logger "icacls failed with exit code " . ($status >> 8) . " for $windows_path", 1 if($status != 0);
 	}
+}
+
+# The locked files of a home are written to <agent>/locklists/<home id>.txt (one relative path per line),
+# so the start check knows which files the lock list covers. An empty list (unlock) removes the file.
+sub lock_list_file
+{
+	my ($homedir) = @_;
+	return undef unless($homedir =~ m{(\d+)[/\\]*$});
+	return AGENT_RUN_DIR . "/locklists/$1.txt";
+}
+
+sub remember_lock_list
+{
+	my ($homedir, @relative_paths) = @_;
+	save_lock_list(lock_list_file($homedir), @relative_paths);
+}
+
+sub read_lock_list
+{
+	my ($homedir) = @_;
+	return load_lock_list(lock_list_file($homedir), $homedir, 'windows');
+}
+
+# diagnose_home(home_id, encryption check): read-only checks of one home for the panel (GSE::Diagnose, contract 1).
+# The panel sends only the home id; the agent finds the folders itself. Nothing is changed.
+sub diagnose_home
+{
+	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($home_id) = decrypt_params(@_);
+	return { contract => 1, error => 'bad home id' } unless(defined $home_id && $home_id =~ /^\d+\z/);
+	my $home = GAME_HOMES_WIN . "\\$home_id";
+	return { contract => 1, home_id => $home_id, error => 'home folder not found' } unless(-d $home);
+	return GSE::Diagnose::build_report(diagnose_facts($home_id, $home));
+}
+
+# The line the last start wrote into startups/<ip>-<port>, split into fields. Empty hash when there is none.
+sub diagnose_startup_info
+{
+	my ($home_id) = @_;
+	opendir(my $dh, GAME_STARTUP_DIR) or return {};
+	foreach my $name (readdir($dh))
+	{
+		next if($name =~ /^\./ || !open(my $fh, '<', Path::Class::File->new(GAME_STARTUP_DIR, $name)));
+		my $line = <$fh> // '';
+		close($fh);
+		my @f = split(/,/, $line);
+		return { exe => $f[2], port => $f[5], console_log => $f[12] // '' } if(@f > 5 && $f[0] eq $home_id);
+	}
+	return {};
+}
+
+# Text of a command, read without a shell. '' when it cannot run.
+sub diagnose_run_text
+{
+	my (@command) = @_;
+	open(my $fh, '-|', @command) or return '';
+	local $/;
+	my $out = <$fh>;
+	close($fh);
+	return defined $out ? $out : '';
+}
+
+sub diagnose_facts
+{
+	my ($home_id, $home) = @_;
+	my $game_path = "$home\\gamefiles";
+	my $manager = gm();
+	my $state = $manager->read_state($home_id);
+	my $startup = diagnose_startup_info($home_id);
+	my $exe = $state->{command} ne '' ? $manager->_executable_path($state) : '';
+	$exe = "$game_path\\$startup->{exe}" if($exe eq '' && defined $startup->{exe} && $startup->{exe} ne '');
+	$exe =~ s{.*[\\/]}{$game_path\\} if($exe ne '' && $exe !~ /^[A-Za-z]:/);
+	my $exit_code = $manager->_last_exit_code($home_id);
+
+	my %locked = map { my $r = $_; $r =~ s{/}{\\}g; ("$home\\$r" => 1) } read_lock_list($home);
+	my @permissions = GSE::DiagnoseWin::permission_rows(
+		home_path => $home, game_path => $game_path, exec_file => $exe, lock_files => [ sort keys %locked ],
+		account => USER_RUNNING_SCRIPT, icacls => \&icacls_text,
+		is_dir => sub { return -d $_[0]; },
+		list_dir => sub { opendir(my $dh, $_[0]) or return (); return grep { !/^\.\.?\z/ } readdir($dh); });
+
+	my $netstat = diagnose_run_text('netstat', '-ano');
+	my $tasklist = diagnose_run_text('tasklist', '/FO', 'CSV', '/NH');
+	my @ports = (defined $state->{port} && $state->{port} =~ /^\d+\z/ && $state->{port} > 0)
+		? GSE::DiagnoseWin::port_rows($state->{port}, $netstat, $tasklist) : ();
+
+	my @game_pids;
+	foreach my $pid ($state->{pid}, $state->{launcher})
+	{
+		next unless($pid && $manager->{pid_alive}->($pid));
+		push @game_pids, $pid, $manager->{child_pids}->($pid);
+	}
+	my %seen;
+	@game_pids = grep { !$seen{$_}++ } @game_pids;
+
+	my @logs;
+	my $console = $startup->{console_log} // '';
+	my @log_files = (['agent screen log', Path::Class::File->new(SCREEN_LOGS_DIR, 'screenlog.' . create_screen_id(SCREEN_TYPE_HOME, $home_id))->stringify], ['last-start.txt', "$home\\last-start.txt"]);
+	unshift @log_files, [$console, "$game_path\\$console"] if($console ne '');
+	foreach my $file (@log_files)
+	{
+		my $entry = GSE::Diagnose::log_entry(@$file);
+		push @logs, $entry if($entry);
+	}
+
+	my ($drive) = $game_path =~ /^([A-Za-z]):/;
+	$drive = 'C' unless(defined $drive);
+	my ($memory_text) = GameManagerWin::run_ps('$o = Get-CimInstance Win32_OperatingSystem; "Free=$($o.FreePhysicalMemory) Total=$($o.TotalVisibleMemorySize)"');
+	my ($disk_text) = GameManagerWin::run_ps('$d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID=\'' . $drive . ':\'"; "Free=$($d.FreeSpace) Total=$($d.Size)"');
+	my $memory = GSE::DiagnoseWin::parse_ps_numbers($memory_text);
+	my $disk = GSE::DiagnoseWin::parse_ps_numbers($disk_text);
+
+	return {
+		os => 'windows', agent_version => AGENT_VERSION, home_id => $home_id, home_path => $home, game_path => $game_path,
+		state => {
+			state => $state->{state}, reason => $state->{reason}, desired => $state->{desired},
+			restarts => scalar(grep { /^\d+\z/ } split(/,/, $state->{crashes} // '')),
+			last_start_at => ($state->{launched_at} || 0) + 0, last_exit_code => defined $exit_code ? $exit_code : '',
+		},
+		logs => \@logs,
+		agent_log => [ GSE::Diagnose::agent_log_lines(AGENT_LOG_FILE, $home_id, 40) ],
+		permissions => \@permissions, ports => \@ports, game_pids => \@game_pids,
+		memory => { total_mb => int(($memory->{Total} || 0) / 1024), free_mb => int(($memory->{Free} || 0) / 1024) },
+		disk => { total_mb => int(($disk->{Total} || 0) / 1048576), free_mb => int(($disk->{Free} || 0) / 1048576) },
+		events => [],
+	};
+}
+
+# The text `icacls <windows path>` prints ('' when it cannot run). List-form open: no shell is involved.
+sub icacls_text
+{
+	my ($windows_path) = @_;
+	open(my $fh, '-|', 'icacls', $windows_path) or return '';
+	local $/;
+	my $out = <$fh>;
+	close($fh);
+	return defined $out ? $out : '';
+}
+
+# Start check (the pre_start_check of the game manager). A deny entry of the agent account that blocks starting or
+# reading a game file ("Access is denied", exit code 5) is removed here. A file of the lock list gets the correct lock
+# again. Returns undef when the start can go on, or the reason that fails the start.
+sub start_blocked_reason
+{
+	my ($state) = @_;
+	my $home = GAME_HOMES_WIN . "\\$state->{id}";
+	my $exe = gm()->_executable_path($state);
+	my %locked;
+	foreach my $relative (read_lock_list($home))
+	{
+		(my $windows_relative = $relative) =~ s{/}{\\}g;
+		$locked{"$home\\$windows_relative"} = 1;
+	}
+	foreach my $file (grep { -e $_ } ($exe, sort keys %locked))
+	{
+		my $problem = heal_blocking_deny($file, $locked{$file});
+		return $problem if(defined $problem);
+	}
+	return undef;
+}
+
+# Removes blocking deny entries from one file. Returns undef when the file is fine afterwards, else the failure reason.
+sub heal_blocking_deny
+{
+	my ($windows_file, $in_lock_list) = @_;
+	my $account = USER_RUNNING_SCRIPT;
+	my @denies = icacls_blocking_denies(icacls_text($windows_file), $windows_file, $account);
+	return undef unless(@denies);
+
+	logger "Start check: $windows_file has a deny entry for $account that stops it from starting (" . join(' ', @denies) . "); removing it.";
+	system('icacls', $windows_file, '/remove:d', $account, '/C', '/Q');
+	run_lock_commands($windows_file, 'lock') if($in_lock_list);
+	return undef unless(icacls_blocking_denies(icacls_text($windows_file), $windows_file, $account));
+	return "start blocked: $windows_file denies execute for $account";
 }
 
 sub agent_win_os_name

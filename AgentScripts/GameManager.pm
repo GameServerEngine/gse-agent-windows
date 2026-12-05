@@ -60,6 +60,8 @@ sub new {
 		kill_pid        => $args{kill_pid}        // sub { 1 },
 		launch          => $args{launch}          // sub { undef },
 		foreground      => $args{foreground}      // sub { 0 },
+		# Optional: called with the state hash before a start; returns a reason text to refuse the start, or undef.
+		pre_start_check => $args{pre_start_check},
 		# Platform wiring supplies the real check; the portable manager default is
 		# permissive so command/state tests do not depend on the host filesystem.
 		executable_exists => $args{executable_exists} // sub { 1 },
@@ -473,6 +475,12 @@ sub _start {
 		$self->_set($h, 'FAILED', pid => 0, desired => 'RUNNING', reason => $reason);
 		return { ok => 0, reason => $reason };
 	}
+	# The host can refuse the start before anything is launched (Windows: a deny entry on the game file).
+	my $blocked = $self->{pre_start_check} ? $self->{pre_start_check}->($h) : undef;
+	if (defined $blocked && length $blocked) {
+		$self->_set($h, 'FAILED', pid => 0, desired => 'RUNNING', reason => $blocked);
+		return { ok => 0, reason => $blocked };
+	}
 	# launched_at is stamped now, so the check never measures this start against an old launch time.
 	$self->_set($h, 'STARTING', pid => 0, launcher => 0, attempts => 0, launched_at => $self->{now}->(), crashes => $h->{crashes}, command => $h->{command}, workdir => $h->{workdir}, port => $h->{port});
 	return $self->_run_attempts($h);
@@ -579,7 +587,8 @@ sub _attempt_failed {
 	$self->_kill_all($h);
 	my $attempts = ($h->{attempts} || 0) + 1;
 	if ($attempts >= $self->{max_attempts}) {
-		my $reason = 'Failed to Start: max restarts reached';
+		# A launcher that ended with an exit code names it ("FAILED: launcher exit code 5 (access denied)").
+		my $reason = $why =~ /^launcher exit code/ ? "FAILED: $why" : 'Failed to Start: max restarts reached';
 		$self->_set($h, 'FAILED', pid => 0, launcher => 0, attempts => $attempts, reason => $reason);
 		return { ok => 0, reason => $reason };
 	}
@@ -796,6 +805,14 @@ sub _last_exit_code {
 	return $1;
 }
 
+# "launcher exit code 5 (access denied)": the exit code of the start script with its plain meaning.
+# 5 is access denied, 2 and 3 are file not found, any other code is shown as the number only.
+sub launcher_exit_text {
+	my ($code) = @_;
+	my %meaning = (5 => ' (access denied)', 2 => ' (file not found)', 3 => ' (file not found)');
+	return "launcher exit code $code" . ($meaning{$code} // '');
+}
+
 # Keeps exactly one copy of a game: any other process from this home's folder with the game's
 # executable is killed, but only once the kept copy is the one holding the game's port. Copies from
 # other folders are never touched, and nothing is killed if the port owner is not the kept copy.
@@ -852,7 +869,10 @@ sub _check_starting {
 	# The game can take a while to appear after its launcher starts. While the launcher
 	# (cmd.exe running serverStart.bat) is alive, keep waiting. A launcher that has exited
 	# with no game running is a failed start.
-	if (!$pid_ok && !$self->_launcher_alive($h)) { return $self->_start_failed($h, 'process exited during startup'); }
+	if (!$pid_ok && !$self->_launcher_alive($h)) {
+		my $code = $self->_last_exit_code($h->{id});
+		return $self->_start_failed($h, defined $code ? launcher_exit_text($code) : 'process exited during startup');
+	}
 	return 'STARTING';
 }
 
@@ -920,7 +940,7 @@ sub _tick {
 		return 'RUNNING';
 	}
 	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^(restart limit reached|Failed to Start: max restarts reached|port not configured)$/) { return 'FAILED'; }
-	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^executable missing:/) { return 'FAILED'; }
+	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^(executable missing:|FAILED: launcher exit code|start blocked:)/) { return 'FAILED'; }
 	if (!$pid_ok && ($h->{state} // '') =~ /^(STOPPED|UNKNOWN|OFFLINE)$/) {
 		return $self->start($id, command => $h->{command}, workdir => $h->{workdir}, port => $h->{port})->{ok} ? 'STARTING' : $self->read_state($id)->{state};
 	}
