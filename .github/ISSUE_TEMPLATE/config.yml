@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GSE Community and technical support
+    url: https://github.com/orgs/GameServerEngine/discussions
+    about: Ask questions, request features, and discuss GSE products.
+  - name: GSE documentation and website
+    url: https://gameserverengine.com
+    about: Product information and documentation.
