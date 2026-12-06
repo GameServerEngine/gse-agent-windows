@@ -713,7 +713,6 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 get_file_part					=> \&get_file_part,
 				 stop_update					=> \&stop_update,
 				 shell_action					=> \&shell_action,
-				 remote_query					=> \&remote_query,
 				 send_steam_guard_code  		=> \&send_steam_guard_code,
 				 steam_workshop					=> \&steam_workshop,
 				 get_workshop_mods_info			=> \&get_workshop_mods_info,
@@ -5724,63 +5723,6 @@ sub shell_action
 		return "1;" . encode_list(time);
 	}
 	return 0;
-}
-
-sub remote_query
-{
-	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($protocol, $game_type, $ip, $c_port, $q_port, $s_port) = decrypt_params(@_);
-	my $PHP_CGI = system('which php-cgi >/dev/null 2>&1');
-	if ($PHP_CGI eq 0)
-	{
-		$PHP_CGI = `which php-cgi`;
-		chomp($PHP_CGI);
-	}
-	else
-	{
-		return -1;
-	}
-	my $php_query_dir = Path::Class::Dir->new(AGENT_RUN_DIR, 'php-query');
-	if($protocol eq 'lgsl')
-	{
-		chdir($php_query_dir->subdir('lgsl'));
-		my $cmd = $PHP_CGI .
-				" -f lgsl_feed.php" .
-				" lgsl_type=" . $game_type .
-				" ip=" . $ip .
-				" c_port=" . $c_port .
-				" q_port=" . $q_port .
-				" s_port=" . $s_port .
-				" request=sp";
-		my $response = `$cmd`;
-		chomp($response);
-		chdir(AGENT_RUN_DIR);
-		if($response eq "FAILURE")
-		{
-			return -1;
-		}
-		return encode_base64($response, "");
-	}
-	elsif($protocol eq 'gameq')
-	{
-		chdir($php_query_dir->subdir('gameq'));
-		my $cmd = $PHP_CGI .
-				" -f gameq_feed.php" .
-				" game_type=" . $game_type .
-				" ip=" . $ip .
-				" c_port=" . $c_port .
-				" q_port=" . $q_port .
-				" s_port=" . $s_port;
-		my $response = `$cmd`;
-		chomp($response);
-		chdir(AGENT_RUN_DIR);
-		if($response eq "FAILURE")
-		{
-			return -1;
-		}
-		return encode_base64($response, "");
-	}
-	return -1;
 }
 
 sub send_steam_guard_code
