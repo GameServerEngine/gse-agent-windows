@@ -293,12 +293,12 @@
       },
       "check": {
         "type": "dpkg",
-        "package": "libatomic1"
+        "package": "libatomic1:amd64"
       },
       "install": {
         "method": "apt",
         "packages": [
-          "libatomic1"
+          "libatomic1:amd64"
         ]
       },
       "evidence": "game test #34: 'libatomic.so.1: cannot open shared object file', exit 127"
