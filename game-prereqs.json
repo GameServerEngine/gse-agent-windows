@@ -12,7 +12,7 @@
     "apt": "Linux: apt-get install 'packages' (adds 'needs_arch' first when set).",
     "stage_and_run": "Windows: use 'file' from the agent's prereq folder, or download it from the https 'url' when it is not there; the file must match 'sha256' (required for a download); then run it with 'silent_args' (or extract it with 'extract_args' and run 'then_run').",
     "game_xml": "Fixed by the game's own XML (post_install/pre_start), nothing to install on the host.",
-    "deb": "Linux: download each file in 'debs' from its 'url', verify its 'sha256', then apt-get install the files (adds 'needs_arch' first when set). For packages the OS release no longer carries."
+    "deb": "Linux: use each file in 'debs' from the agent's own prereq/linux folder (shipped in the repository) and, when it is not there, download it from its 'url'; the file must match its 'sha256'; then apt-get install the files (adds 'needs_arch' first when set). For packages the OS release no longer carries."
   },
   "tested_on": {
     "linux": [
@@ -427,7 +427,7 @@
           }
         ]
       },
-      "evidence": "game test on game6 2026-12-07: bf1942_lnxded and bfv_linded 'libncurses.so.5: cannot open shared object file', exit 127. Ubuntu 24.04 dropped libncurses5 and libtinfo5, so the Ubuntu 22.04 packages (6.3-2) are installed; tested on game6."
+      "evidence": "game test on game6 2026-12-07: bf1942_lnxded and bfv_linded 'libncurses.so.5: cannot open shared object file', exit 127. Ubuntu 24.04 dropped libncurses5 and libtinfo5, so the Ubuntu 22.04 packages (6.3-2) are installed; tested on game6. The two files are shipped in the agent's prereq/linux folder (Ubuntu licence allows redistribution), so a host needs no network for them; the url is only the fallback."
     },
     {
       "id": "linux-csgo-libgcc-fix",
