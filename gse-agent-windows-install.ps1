@@ -238,6 +238,14 @@ Say "Checking the bundled Perl and the agent"
 & "$AgentDir\bin\bash.exe" -lc "cd /AgentScripts && . ./perl_env.sh && perl_preflight && perl -c ./agent_core.pl"
 if ($LASTEXITCODE -ne 0) { Fail "The agent did not pass its startup check (see the output above)." }
 
+# ---------- game prerequisites ----------
+# Every host must be able to run any game: Visual C++ and DirectX runtimes come from game-prereqs.json.
+if (Test-Path "$AgentDir\Check-GamePrereqs.ps1") {
+    Say "Installing the game prerequisites (Visual C++ runtimes, DirectX)"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$AgentDir\Check-GamePrereqs.ps1" -Install -StageDir "$AgentDir\prereq"
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Some game prerequisites are still missing; see the list above." }
+}
+
 # ---------- service ----------
 Say "Registering the Windows service $ServiceName"
 & "$AgentDir\bin\cygrunsrv.exe" -I $ServiceName -d "GSE Windows Agent ($ServerId)" -p /bin/bash -a /AgentScripts/agent_service_wrapper.sh `

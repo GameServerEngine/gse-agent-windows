@@ -10,8 +10,9 @@
   },
   "install_methods": {
     "apt": "Linux: apt-get install 'packages' (adds 'needs_arch' first when set).",
-    "stage_and_run": "Windows: copy 'file' from the agent's prereq folder or the files server path 'stage_path', verify 'sha256', then run it with 'silent_args'.",
-    "game_xml": "Fixed by the game's own XML (post_install/pre_start), nothing to install on the host."
+    "stage_and_run": "Windows: use 'file' from the agent's prereq folder, or download it from the https 'url' when it is not there; the file must match 'sha256' (required for a download); then run it with 'silent_args' (or extract it with 'extract_args' and run 'then_run').",
+    "game_xml": "Fixed by the game's own XML (post_install/pre_start), nothing to install on the host.",
+    "deb": "Linux: download each file in 'debs' from its 'url', verify its 'sha256', then apt-get install the files (adds 'needs_arch' first when set). For packages the OS release no longer carries."
   },
   "tested_on": {
     "linux": [
@@ -303,6 +304,132 @@
       "evidence": "game test #34: 'libatomic.so.1: cannot open shared object file', exit 127"
     },
     {
+      "id": "linux-java",
+      "os": "linux",
+      "description": "Java runtime (Minecraft family and other Java servers)",
+      "required": true,
+      "applies_to": {
+        "games": [
+          "minecraft"
+        ]
+      },
+      "check": {
+        "type": "dpkg",
+        "package": "openjdk-21-jre-headless"
+      },
+      "install": {
+        "method": "apt",
+        "packages": [
+          "openjdk-21-jre-headless"
+        ]
+      },
+      "evidence": "game test #99: 'java: command not found', exit 127. Java version per game not yet recorded (some need 17 or 8)."
+    },
+    {
+      "id": "linux-libcurl-gnutls-i386",
+      "os": "linux",
+      "description": "32-bit libcurl-gnutls (Don't Starve Together)",
+      "required": true,
+      "applies_to": {
+        "games": [
+          "dontstarvetogether"
+        ]
+      },
+      "check": {
+        "type": "dpkg",
+        "package": "libcurl4-gnutls-dev:i386"
+      },
+      "install": {
+        "method": "apt",
+        "packages": [
+          "libcurl4-gnutls-dev:i386"
+        ],
+        "needs_arch": "i386"
+      },
+      "evidence": "game test #69: ldd missing libcurl-gnutls.so.4"
+    },
+    {
+      "id": "linux-libcxx",
+      "os": "linux",
+      "description": "LLVM libc++ and libc++abi (Pavlov)",
+      "required": true,
+      "applies_to": {
+        "games": [
+          "pavlov"
+        ]
+      },
+      "check": {
+        "type": "dpkg",
+        "package": "libc++1"
+      },
+      "install": {
+        "method": "apt",
+        "packages": [
+          "libc++1",
+          "libc++abi1"
+        ]
+      },
+      "evidence": "game test #109: ldd missing libc++.so.1, libc++abi.so.1"
+    },
+    {
+      "id": "linux-libstdcxx5-i386",
+      "os": "linux",
+      "description": "32-bit libstdc++.so.5 (Call of Duty family)",
+      "required": true,
+      "applies_to": {
+        "games": [
+          "callofduty",
+          "callofduty2",
+          "callofdutyuo"
+        ]
+      },
+      "check": {
+        "type": "dpkg",
+        "package": "libstdc++5:i386"
+      },
+      "install": {
+        "method": "apt",
+        "packages": [
+          "libstdc++5:i386"
+        ],
+        "needs_arch": "i386"
+      },
+      "evidence": "game test on game6 2026-12-07: cod_lnxded 'error while loading shared libraries: libstdc++.so.5', exit 127 (callofduty, callofduty2, callofdutyuo)"
+    },
+    {
+      "id": "linux-libncurses5-i386",
+      "os": "linux",
+      "description": "32-bit libncurses.so.5 and libtinfo.so.5 (Battlefield 1942 family)",
+      "required": true,
+      "applies_to": {
+        "games": [
+          "bf1942",
+          "bfvietnam"
+        ]
+      },
+      "check": {
+        "type": "dpkg",
+        "package": "libncurses5:i386"
+      },
+      "install": {
+        "method": "deb",
+        "needs_arch": "i386",
+        "debs": [
+          {
+            "file": "libtinfo5_6.3-2_i386.deb",
+            "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_i386.deb",
+            "sha256": "399ba7f9157bd65617968ff294bd38827686c918974e78a594aeab120b98c7a9"
+          },
+          {
+            "file": "libncurses5_6.3-2_i386.deb",
+            "url": "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2_i386.deb",
+            "sha256": "25f2e9e59cc9e4a02418f45b4f2656cfd94725c166fa68ce9ab1aa5568982c7a"
+          }
+        ]
+      },
+      "evidence": "game test on game6 2026-12-07: bf1942_lnxded and bfv_linded 'libncurses.so.5: cannot open shared object file', exit 127. Ubuntu 24.04 dropped libncurses5 and libtinfo5, so the Ubuntu 22.04 packages (6.3-2) are installed; tested on game6."
+    },
+    {
       "id": "linux-csgo-libgcc-fix",
       "os": "linux",
       "description": "CS:GO's bundled bin/libgcc_s.so.1 must be removed so the system copy is used",
@@ -350,9 +477,10 @@
         "file": "vcredist_x86_2010_sp1.exe",
         "source_page": "https://www.microsoft.com/en-us/download/details.aspx?id=8328",
         "stage_path": "prereq/windows/vcredist_x86_2010_sp1.exe",
-        "sha256": null,
+        "sha256": "99dce3c841cc6028560830f7866c9ce2928c98cf3256892ef8e6cf755147b0d8",
         "silent_args": "/q /norestart",
-        "staged": false
+        "staged": true,
+        "url": "https://download.microsoft.com/download/1/6/5/165255E7-1014-4D0A-B094-B6A430A6BFFC/vcredist_x86.exe"
       },
       "evidence": "DayZ Mod install page lists it. Arma 2 / OA servers load the 2010 runtime."
     },
@@ -381,9 +509,10 @@
         "file": "vcredist_x86_2013.exe",
         "source_page": "https://www.microsoft.com/en-us/download/details.aspx?id=40784",
         "stage_path": "prereq/windows/vcredist_x86_2013.exe",
-        "sha256": null,
+        "sha256": "a22895e55b26202eae166838edbe2ea6aad00d7ea600c11f8a31ede5cbce2048",
         "silent_args": "/install /quiet /norestart",
-        "staged": false
+        "staged": true,
+        "url": "https://download.microsoft.com/download/2/E/6/2E61CFA4-993B-4DD4-91DA-3737CD5CD6E3/vcredist_x86.exe"
       },
       "evidence": "Epoch Mod wiki 'Server Setup & Information': prerequisite before installing the server."
     },
@@ -401,6 +530,7 @@
       "check": {
         "type": "registry",
         "paths": [
+          "HKLM:\\SOFTWARE\\Wow6432Node\\Microsoft\\VisualStudio\\12.0\\VC\\Runtimes\\x64",
           "HKLM:\\SOFTWARE\\Microsoft\\VisualStudio\\12.0\\VC\\Runtimes\\x64"
         ],
         "value": "Installed",
@@ -411,11 +541,12 @@
         "file": "vcredist_x64_2013.exe",
         "source_page": "https://www.microsoft.com/en-us/download/details.aspx?id=40784",
         "stage_path": "prereq/windows/vcredist_x64_2013.exe",
-        "sha256": null,
+        "sha256": "e554425243e3e8ca1cd5fe550db41e6fa58a007c74fad400274b128452f38fb8",
         "silent_args": "/install /quiet /norestart",
-        "staged": false
+        "staged": true,
+        "url": "https://download.microsoft.com/download/2/E/6/2E61CFA4-993B-4DD4-91DA-3737CD5CD6E3/vcredist_x64.exe"
       },
-      "evidence": "Same Microsoft page as the x86 package (64-bit Arma 3 server). Not yet proven on GAME3."
+      "evidence": "Same Microsoft page as the x86 package (64-bit Arma 3 server). Not yet proven on GAME3. Checked on game3 2026-12-07: a 64-bit Windows registers the x64 runtime under Wow6432Node (v12.0.40664 there), so that path is checked first."
     },
     {
       "id": "win-directx-jun2010",
@@ -445,7 +576,7 @@
         "extract_args": "/Q /T:<tempdir>",
         "then_run": "DXSETUP.exe /silent",
         "staged": true,
-        "staged_at": "/home/dev/projects/prereq-staging/ (dev server)"
+        "url": "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe"
       },
       "evidence": "Arma 2 / Operation Arrowhead requires DirectX 9.0c (Steam store page)."
     }

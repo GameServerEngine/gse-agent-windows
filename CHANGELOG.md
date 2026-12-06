@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## Unreleased (2026-12-07)
+
+- **Game runtimes were never installed:** `Check-GamePrereqs.ps1 -Install` needed the installers staged by hand, so nothing ever ran it. It now downloads a missing Microsoft installer from the manifest's https url and checks it against a pinned sha256, `gse-agent-windows-install.ps1` runs it before the service is registered, and the Visual C++ 2013 x64 check now looks under Wow6432Node (where a 64-bit Windows keeps it). Run on game3: all four runtimes pass.
+
 ## 1.14.0 (2026-12-05)
 
 - **A game server could not start because its locked file denied too much (exit code 5, "Access is denied"):** the Windows file lock denied `(W)`, which also carries read-control and synchronize rights, so Windows refused to start a locked program. Tested on game3 with copies of `whoami.exe`: deny `(W)`, `(W,D)` and `(WD,AD,WEA,WA,D)` stop the program, deny `(WD,AD,WEA,WA)` lets it start while append and replace stay denied. The lock now removes old deny entries of the account first (this heals files locked by older agents) and then denies exactly `(WD,AD,WEA,WA)`. Delete still works through the folder (accepted for now).

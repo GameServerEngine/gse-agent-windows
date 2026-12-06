@@ -3,6 +3,7 @@
 #   .\Check-GamePrereqs.ps1 -Game arma2oa         only what that game needs
 #   .\Check-GamePrereqs.ps1 -Json                 machine-readable result (for the panel)
 #   .\Check-GamePrereqs.ps1 -Install -StageDir C:\GSE\prereq   install missing ones from staged installers (sha256 is verified)
+#   Missing installers are downloaded from the manifest's https url and checked against its pinned sha256.
 # Exit code: 0 all required present, 2 something required is missing, 1 manifest error.
 param(
     [string]$Manifest = (Join-Path $PSScriptRoot 'game-prereqs.json'),
@@ -60,10 +61,17 @@ if ($Install) {
         $i = $p.install
         if ($i.method -ne 'stage_and_run') { continue }
         $file = Join-Path $StageDir $i.file
+        if (-not (Test-Path $file) -and $i.url) {
+            # Not staged by hand: download it, but only over https and only against a pinned sha256.
+            if ($i.url -notmatch '^https://[A-Za-z0-9._~:/%+-]+$' -or -not $i.sha256) { Write-Warning "$($p.id): the download needs an https url and a pinned sha256 in the manifest"; continue }
+            New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            try { (New-Object Net.WebClient).DownloadFile($i.url, $file) } catch { Write-Warning "$($p.id): could not download $($i.url): $_"; continue }
+        }
         if (-not (Test-Path $file)) { Write-Warning "$($p.id): installer $file is not staged (get it from $($i.source_page))"; continue }
         if ($i.sha256) {
             $h = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
-            if ($h -ne $i.sha256.ToLower()) { Write-Warning "$($p.id): sha256 of $file does not match the manifest, not installing"; continue }
+            if ($h -ne $i.sha256.ToLower()) { Write-Warning "$($p.id): sha256 of $file does not match the manifest, not installing"; Remove-Item $file -Force -ErrorAction SilentlyContinue; continue }
         }
         if ($i.then_run) {
             $tmp = Join-Path $env:TEMP ('gse-prereq-' + $p.id)
