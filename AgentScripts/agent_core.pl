@@ -717,7 +717,8 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 steam_workshop					=> \&steam_workshop,
 				 get_workshop_mods_info			=> \&get_workshop_mods_info,
 				restic_job_start			=> \&restic_job_start,
-				restic_job_status			=> \&restic_job_status
+				restic_job_status			=> \&restic_job_status,
+				home_switch_slot			=> \&home_switch_slot
 			 },
 			 debug	 => 4,
 			 LocalPort => AGENT_PORT,
@@ -4003,21 +4004,27 @@ sub restic_job_argv_ok
 		return (@args == 8
 			&& restic_arg_home_path_ok($args[0])
 			&& $args[1] eq '--exclude' && $args[2] eq $args[0] . '\restic-restore'
-			&& $args[3] eq '--tag' && ($args[4] eq 'baseline' || $args[4] eq 'customer')
+			&& $args[3] eq '--tag' && ($args[4] eq 'baseline' || $args[4] eq 'customer' || $args[4] eq 'switch')
 			&& $args[5] eq '--tag' && $args[6] =~ /^home-[0-9]{1,10}\z/
 			&& $args[7] eq '--json') ? 1 : 0;
 	}
 	if ($sub eq 'restore')
 	{
-		# restore <snapshot> [--include <game folder path>] --target <game folder path>
-		return 0 unless (@args >= 3 && $args[0] =~ /^[a-f0-9]{8,64}\z/);
-		my @rest = @args[1 .. $#args];
-		if (@rest && $rest[0] eq '--include')
+		# In place: restore <snapshot>:/C/GSE/.../<id> --target C:\GSE\...\<id> --delete
+		# restic names a Windows path inside a snapshot as /<drive>/<folders with slashes>.
+		# Puts the folder back exactly as it was in the snapshot (files added since are removed).
+		if (@args == 4 && $args[0] =~ /^([a-f0-9]{8,64}):(.+)\z/s)
 		{
-			return 0 unless (@rest >= 2 && restic_arg_home_path_ok($rest[1]));
-			splice(@rest, 0, 2);
+			my $src = $2;
+			my $target = $args[2];
+			return 0 unless ($args[1] eq '--target' && $args[3] eq '--delete'
+				&& restic_arg_home_path_ok($target) && $target =~ /\\[0-9]{1,10}\z/);
+			my $want = $target;
+			$want =~ s/^([A-Za-z]):/\/$1/;
+			$want =~ s/\\/\//g;
+			return ($src eq $want) ? 1 : 0;
 		}
-		return (@rest == 2 && $rest[0] eq '--target' && restic_arg_home_path_ok($rest[1])) ? 1 : 0;
+		return 0;
 	}
 	if ($sub eq 'forget')
 	{
@@ -4104,6 +4111,82 @@ sub restic_run_supervisor
 	restic_job_write_file("$dir/status.json",
 		JSON::PP->new->canonical->encode({ state => 'done', exit => $code + 0, finished => time() }));
 	POSIX::_exit(0);
+}
+
+# ---------------------------------------------------------------------------
+# Game switch: the old game folder is moved aside while the new game installs,
+# so the old files stay on disk until the new install has worked.
+# home_switch_slot(action, home_id, check)
+#   space   -> ok;<free KiB on the game disk>;<KiB used by the game folder>
+#   park    -> moves <root>\<id> to <root>\switch-old-<id>
+#   unpark  -> removes whatever is in <root>\<id> and moves the parked folder back
+#   discard -> deletes the parked folder
+#   status  -> ok;<game folder exists 0|1>;<parked folder exists 0|1>
+# The game server must be stopped: Windows refuses to move a folder with open files.
+# ---------------------------------------------------------------------------
+sub home_switch_paths
+{
+	my ($home_id) = @_;
+	return () unless (defined $home_id && $home_id =~ /^[1-9][0-9]{0,9}\z/);
+	my $root = Cygwin::win_to_posix_path(GAME_HOMES_WIN);
+	return ("$root/$home_id", "$root/switch-old-$home_id", $root);
+}
+
+sub home_switch_rm_rf
+{
+	my ($path) = @_;
+	return 1 unless -e $path;
+	File::Path::remove_tree($path);
+	return -e $path ? 0 : 1;
+}
+
+sub home_switch_slot
+{
+	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($action, $home_id) = decrypt_params(@_);
+	my ($home, $parked, $root) = home_switch_paths($home_id);
+	return "1;" . encode_list('error', 'bad_home_id') unless defined $home;
+	$action = '' unless defined $action;
+
+	if ($action eq 'status')
+	{
+		return "1;" . encode_list('ok', (-d $home ? 1 : 0), (-d $parked ? 1 : 0));
+	}
+	if ($action eq 'space')
+	{
+		my @df = `df -Pk -- '$root' 2>/dev/null`;
+		my $free = (@df >= 2 && $df[1] =~ /^\S+\s+\d+\s+\d+\s+(\d+)\s/) ? $1 : -1;
+		my $used = 0;
+		if (-d $home)
+		{
+			my $du = `du -sk -- '$home' 2>/dev/null`;
+			$used = ($du =~ /^(\d+)/) ? $1 : -1;
+		}
+		return "1;" . encode_list('ok', $free, $used);
+	}
+	if ($action eq 'park')
+	{
+		return "1;" . encode_list('error', 'already_parked') if -e $parked;
+		return "1;" . encode_list('error', 'no_game_folder') unless -d $home;
+		rename($home, $parked) or return "1;" . encode_list('error', "rename_failed: $!");
+		logger "Game switch: parked $home as $parked";
+		return "1;" . encode_list('ok');
+	}
+	if ($action eq 'unpark')
+	{
+		return "1;" . encode_list('error', 'nothing_parked') unless -d $parked;
+		home_switch_rm_rf($home) or return "1;" . encode_list('error', 'cannot_clear_new_folder');
+		rename($parked, $home) or return "1;" . encode_list('error', "rename_failed: $!");
+		logger "Game switch: moved $parked back to $home";
+		return "1;" . encode_list('ok');
+	}
+	if ($action eq 'discard')
+	{
+		home_switch_rm_rf($parked) or return "1;" . encode_list('error', 'delete_failed');
+		logger "Game switch: deleted $parked";
+		return "1;" . encode_list('ok');
+	}
+	return "1;" . encode_list('error', 'bad_action');
 }
 
 # restic_job_start(job_id, argv_json, env_json, check)
