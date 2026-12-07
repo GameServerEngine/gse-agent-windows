@@ -217,10 +217,14 @@ foreach my $name (sort keys %bad_source)
 	check($req && $req->{gamefiles} eq abs_path($home) . '/gamefiles', 'valid management home: gamefiles is <management_home>/gamefiles');
 	check($req && $req->{gamefiles} !~ m{/gamefiles/gamefiles}, 'gamefiles is not doubled');
 
+	my $fresh = "$root/fresh_home_" . $$;
+	my ($fresh_req) = GSE::Installation::validate_request(request($fresh));
+	check($fresh_req && -d $fresh && $fresh_req->{gamefiles} eq abs_path($fresh) . '/gamefiles', 'a new management home is created below an existing folder');
+
 	my %rejected = (
 		'relative management home'    => [management_home => 'relative/home'],
 		'empty management home'       => [management_home => ''],
-		'missing management home'     => [management_home => "$root/nowhere"],
+		'management home without a parent folder' => [management_home => "$root/nowhere/deeper"],
 		'management home traversal'   => [management_home => "$home/../../etc"],
 		'management home is a file'   => [management_home => $core_file],
 		'filesystem root'             => [management_home => '/'],

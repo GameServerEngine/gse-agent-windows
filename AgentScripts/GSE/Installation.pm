@@ -172,6 +172,21 @@ sub check_management_home
 	return ('invalid_management_home', 'management_home must be an absolute path.') unless($home =~ m{^/});
 	return ('invalid_management_home', 'management_home has a parent directory segment.') if(grep { $_ eq '..' } split m{/}, $home);
 
+	# A new server has no folder yet: create the management home (gamefiles follows in the
+	# preparing step), but only below an existing folder that is not the file system root.
+	if(!-e $home && !-l $home)
+	{
+		my @segments = grep { length } split m{/}, $home;
+		(my $parent = $home) =~ s{/+[^/]+/*\z}{};
+		my $parent_real = $parent ne '' ? GSE::InstallationAdapter::real_path($parent) : undef;
+		my $run_dir = GSE::InstallationAdapter::real_path(GSE::InstallationAdapter::run_dir());
+		if(@segments >= 2 && defined $parent_real && -d $parent_real
+			&& !(defined $run_dir && path_is_inside($parent_real, $run_dir)))
+		{
+			eval { make_path($home) };
+		}
+	}
+
 	my $real = GSE::InstallationAdapter::real_path($home);
 	return ('invalid_management_home', 'management_home is not an existing directory.') unless(defined $real && -d $real);
 	return ('invalid_management_home', 'management_home is too close to the file system root.') if(grep({ length } split m{/}, $real) < 2);
