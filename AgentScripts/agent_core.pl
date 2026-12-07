@@ -3586,6 +3586,8 @@ sub status_sample
 	$out .= "disk_total=$disk_total\n";
 	$out .= "disk_used=$disk_used\n";
 	$out .= "disk_error=$disk_error\n" if $disk_total == 0;
+	my $baseline = status_baseline();
+	$out .= "baseline=$baseline\n" if $baseline ne '';
 	for my $i (1 .. scalar(@top_cpu)) { $out .= "proc_cpu.$i=$top_cpu[$i - 1]\n"; }
 	for my $i (1 .. scalar(@top_ram)) { $out .= "proc_ram.$i=$top_ram[$i - 1]\n"; }
 	$out .= "$_\n" foreach @homes;
@@ -3719,6 +3721,48 @@ sub status_install_build
 # Size of a game server folder, from the disk-usage file in it ("<epoch> <bytes>").
 # Measuring a big folder takes a while, so it runs in the background at most once an hour
 # and this returns the last result. Empty values until the first measurement is done.
+# How often a game folder's size is measured, and how often the server baseline runs.
+use constant STATUS_DISK_EVERY     => 86400;
+use constant STATUS_BASELINE_EVERY => 86400;
+
+# Number of logical CPUs from /proc/cpuinfo (Cygwin's sysconf has no core count), at least 1.
+sub status_core_count
+{
+    my $n = 0;
+    if (open(my $fh, '<', '/proc/cpuinfo')) { while (<$fh>) { $n++ if /^processor\s*:/; } close($fh); }
+    return $n || 1;
+}
+
+# True when the machine is too busy for background disk work: the 1-minute load (Cygwin's
+# /proc/loadavg) is above the number of cores times $share.
+sub status_machine_busy
+{
+    my ($share) = @_;
+    my $cores = status_core_count();
+    open(my $fh, '<', '/proc/loadavg') or return 0;
+    my $line = <$fh>;
+    close($fh);
+    return 0 unless defined $line && $line =~ /^(\S+)/;
+    return $1 > $cores * $share ? 1 : 0;
+}
+
+# When a game was last installed or updated (epoch, 0 when unknown): the newest SteamCMD app
+# manifest of the server, which SteamCMD rewrites on every update. A few stat calls, no walk.
+sub status_home_installed_at
+{
+    my ($home_dir) = @_;
+    my $newest = 0;
+    foreach my $file (glob("'$home_dir/gamefiles/steamapps/appmanifest_'*.acf"), glob("'$home_dir/steamapps/appmanifest_'*.acf")) {
+        my $mtime = (stat($file))[9] || 0;
+        $newest = $mtime if $mtime > $newest;
+    }
+    return $newest;
+}
+
+# Size of a game folder in bytes and when it was measured (epoch). Measured at most once a day
+# per game and again after an update, one folder at a time for the whole machine, in the
+# background at the lowest priority (Cygwin nice 19 = Windows idle priority class), and not
+# started while the machine is busy. Returns the cached value meanwhile.
 sub status_home_disk
 {
 	my ($home_dir) = @_;
@@ -3730,13 +3774,98 @@ sub status_home_disk
 		close($fh);
 		($at, $bytes) = ($1, $2) if (defined $line && $line =~ /^(\d+) (\d+)/);
 	}
-	my $running = "$cache.running";
-	my $busy = -e $running && (time() - (stat($running))[9]) < 3600;
-	if (!$busy && ($at eq '' || time() - $at >= 3600))
-	{
-		system("touch '$running' && ( b=\$(du -sb '$home_dir' 2>/dev/null | cut -f1); [ -n \"\$b\" ] && echo \"\$(date +%s) \$b\" > '$cache'; rm -f '$running' ) >/dev/null 2>&1 &");
-	}
+	return ($bytes, $at) if $at ne '' && time() - $at < STATUS_DISK_EVERY && status_home_installed_at($home_dir) <= $at;
+	return ($bytes, $at) if status_machine_busy(1);
+	# One measurement at a time on the whole machine (the marker is dropped after an hour in case it was left behind).
+	my $running = AGENT_RUN_DIR . '/disk-usage.running';
+	return ($bytes, $at) if -e $running && (time() - (stat($running))[9]) < 3600;
+	system("touch '$running' && ( b=\$(nice -n 19 du -sb '$home_dir' 2>/dev/null | cut -f1); [ -n \"\$b\" ] && echo \"\$(date +%s) \$b\" > '$cache'; rm -f '$running' ) >/dev/null 2>&1 &");
 	return ($bytes, $at);
+}
+
+# The server baseline, measured once a day at a quiet moment in the background at the lowest
+# priority: disk write speed and fsync latency on the game drive, a single-thread CPU score and
+# the CPU model. Returns the last result as JSON text ('' before the first one).
+sub status_baseline
+{
+	my $file = AGENT_RUN_DIR . '/baseline.json';
+	my $last = '';
+	if (open(my $fh, '<', $file)) { local $/; $last = <$fh>; $last = '' unless defined $last; close($fh); chomp $last; }
+	my $age = -f $file ? time() - (stat($file))[9] : STATUS_BASELINE_EVERY;
+	return $last if $age < STATUS_BASELINE_EVERY;
+	return $last if status_machine_busy($age < STATUS_BASELINE_EVERY + 6 * 3600 ? 0.25 : 0.5);
+	my $running = AGENT_RUN_DIR . '/baseline.running';
+	return $last if -e $running && (time() - (stat($running))[9]) < 3600;
+	open(my $mark, '>', $running) or return $last;
+	close($mark);
+	my $pid = fork();
+	if (defined $pid && !$pid)
+	{
+		open(STDIN, '<', '/dev/null');
+		open(STDOUT, '>', '/dev/null');
+		open(STDERR, '>', '/dev/null');
+		POSIX::nice(19);
+		my $volume = `cygpath -u '@{[GAME_HOMES_WIN]}' 2>/dev/null`;
+		chomp $volume;
+		my $result = status_measure_baseline($volume ne '' ? $volume : GAME_HOMES_WIN);
+		if ($result && open(my $fh, '>', "$file.tmp"))
+		{
+			print $fh JSON::PP->new->canonical->encode($result) . "\n";
+			rename("$file.tmp", $file) if close($fh);
+		}
+		unlink($running);
+		POSIX::_exit(0);
+	}
+	unlink($running) unless defined $pid;
+	return $last;
+}
+
+# The measurements themselves (also called by the tests). Writes and removes one 8 MB file.
+sub status_measure_baseline
+{
+    my ($volume) = @_;
+    require Time::HiRes;
+    require IO::Handle;
+    my %r = (measured_at => time(), volume => $volume);
+    if (open(my $fh, '<', '/proc/cpuinfo')) {
+        while (my $line = <$fh>) { if ($line =~ /^model name\s*:\s*(.+?)\s*$/) { $r{cpu_model} = $1; last; } }
+        close($fh);
+    }
+    $r{cores} = status_core_count();
+    # CPU: SHA-256 rounds over 64 KB in one second on one thread.
+    my $block = 'x' x 65536;
+    my ($n, $t0) = (0, Time::HiRes::time());
+    while (Time::HiRes::time() - $t0 < 1) { Digest::SHA::sha256($block) for 1 .. 16; $n += 16; }
+    $r{cpu_score} = int($n * 64 / (Time::HiRes::time() - $t0));    # KB hashed per second
+    # Disk: 8 MB written and flushed, then 32 flushed 4 KB writes for the latency.
+    my $path = "$volume/.gse-baseline.$$";
+    if (sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_EXCL, 0600)) {
+        my $mb = 'b' x 1048576;
+        my $t = Time::HiRes::time();
+        my $ok = 1;
+        for (1 .. 8) { $ok = 0 unless syswrite($fh, $mb) == 1048576; }
+        $ok = 0 unless IO::Handle::sync($fh);
+        my $dt = Time::HiRes::time() - $t;
+        $r{disk_write_mb_s} = sprintf('%.1f', 8 / $dt) + 0 if $ok && $dt > 0;
+        my @lat;
+        my $small = 'c' x 4096;
+        for (1 .. 32) {
+            $t = Time::HiRes::time();
+            last unless syswrite($fh, $small) == 4096 && IO::Handle::sync($fh);
+            push @lat, Time::HiRes::time() - $t;
+        }
+        if (@lat) {
+            @lat = sort { $a <=> $b } @lat;
+            my $sum = 0; $sum += $_ for @lat;
+            $r{fsync_ms_avg} = sprintf('%.2f', 1000 * $sum / @lat) + 0;
+            $r{fsync_ms_p95} = sprintf('%.2f', 1000 * $lat[int(0.95 * $#lat)]) + 0;
+        }
+        close($fh);
+        unlink($path);
+    } else {
+        $r{error} = "cannot write to $volume";
+    }
+    return \%r;
 }
 
 ### Return -1 In case of invalid param

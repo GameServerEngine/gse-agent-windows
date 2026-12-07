@@ -170,8 +170,18 @@ server that has a status file:
 - CPU and RAM add up the game process and the bot (BEC) with all their child processes,
   found from the `pid` in `status` and `bot-status`. A stopped server reports 0 and 0.
 - `disk` and `disk_at`: size in bytes of the server folder and when it was measured. The size is
-  measured in the background at most once an hour (`du -sb`, result in `<home>/disk-usage`),
-  so the sample never waits for it. Both are empty until the first measurement is done.
+  measured in the background (`nice -n 19 du -sb`, Windows idle priority class, result in
+  `<home>/disk-usage`) once a day per server and again after an update (a newer SteamCMD app
+  manifest), one folder at a time on the machine, and not started while the 1-minute load is above
+  the number of cores. The sample never waits for it. Both are empty until the first measurement.
+
+The sample also carries the server baseline once it has been measured, the same as the Linux agent:
+
+    baseline={"cores":8,"cpu_model":"...","cpu_score":...,"disk_write_mb_s":...,"fsync_ms_avg":...,"fsync_ms_p95":...,"measured_at":...,"volume":"/cygdrive/c/..."}
+
+Once a day at a quiet moment (load under a quarter of the cores; after 30 hours under half), at idle
+priority: a one-second single-thread SHA-256 score, 8 MB written and flushed on the game drive and 32
+flushed 4 KB writes. Kept in `baseline.json` in the agent folder.
 
 The Linux agent sends the same lines, plus `container.<n>=` lines for Docker containers that do
 not belong to a game server.

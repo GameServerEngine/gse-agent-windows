@@ -4,6 +4,8 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased (2026-12-07)
 
+- **The folder-size check could stutter a game:** `status_sample` ran `du` over every game folder each hour at normal priority. It now runs once a day per server and after an update, one folder at a time, at Windows idle priority, and not while the machine is busy (cores counted from /proc/cpuinfo, because Cygwin's sysconf has no core count).
+- **Server baseline:** once a day at a quiet moment `status_sample` also measures disk write speed, flush latency and a single-thread CPU score, with the CPU model, and returns them as `baseline=`. New test: `tests/status_baseline_windows_test.pl` (run on game3).
 - **Game runtimes were never installed:** `Check-GamePrereqs.ps1 -Install` needed the installers staged by hand, so nothing ever ran it. It now downloads a missing Microsoft installer from the manifest's https url and checks it against a pinned sha256, `gse-agent-windows-install.ps1` runs it before the service is registered, and the Visual C++ 2013 x64 check now looks under Wow6432Node (where a 64-bit Windows keeps it). Run on game3: all four runtimes pass.
 
 ## 1.14.0 (2026-12-05)
