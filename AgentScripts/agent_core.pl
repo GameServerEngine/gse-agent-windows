@@ -4169,6 +4169,12 @@ sub home_switch_slot
 		return "1;" . encode_list('error', 'already_parked') if -e $parked;
 		return "1;" . encode_list('error', 'no_game_folder') unless -d $home;
 		rename($home, $parked) or return "1;" . encode_list('error', "rename_failed: $!");
+		# The installer needs the game folder to exist.
+		if (!mkdir($home))
+		{
+			rename($parked, $home);
+			return "1;" . encode_list('error', "cannot_create_empty_folder: $!");
+		}
 		logger "Game switch: parked $home as $parked";
 		return "1;" . encode_list('ok');
 	}
