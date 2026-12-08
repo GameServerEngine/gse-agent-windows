@@ -105,7 +105,7 @@ server that has a status file:
 
 - `state`: the game manager state (RUNNING, STOPPED, ...).
 - `cpu`: percent of the whole machine over the one-second window the sample measures.
-- `ram`: bytes of working set.
+- `ram`: private bytes of the game's processes (Task Manager's "Commit size"), also what Windows moved out of RAM. Before 2026-12-08 this was the working set, which Windows trims, so it read 2-2.5 times too low.
 - CPU and RAM add up the game process and the bot (BEC) with all their child processes,
   found from the `pid` in `status` and `bot-status`. A stopped server reports 0 and 0.
 - `disk` and `disk_at`: size in bytes of the server folder and when it was measured. The size is

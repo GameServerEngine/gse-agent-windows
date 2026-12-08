@@ -2879,20 +2879,23 @@ sub status_win_proc_snapshot
 	# before PowerShell sees it (the same as the listener check in this file).
 	# Win32_Process gives the parent of each process, which the per-server figures need.
 	# KernelModeTime and UserModeTime are in units of 100 ns; dividing by 10000000 gives seconds.
+	# The fifth field is the process's private bytes (Task Manager's "Commit size"): the memory it has taken, also the
+	# part Windows moved out of RAM. The working set (in RAM right now) was used before 2026-12-08 and read 2-2.5 times
+	# too low for game servers, because Windows trims the working set of idle memory.
 	# The seventh field is the full path of the program file (empty when Windows hides it).
 	# The sixth field is the creation time in 100 ns ticks. With the PID it names one process for good,
 	# because Windows reuses PIDs. It is empty when Windows reports no creation time.
-	my $ps = q{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f \$_.ProcessId, \$_.ParentProcessId, \$_.Name, ((\$_.KernelModeTime + \$_.UserModeTime) / 10000000), \$_.WorkingSetSize, \$(if (\$_.CreationDate) { \$_.CreationDate.ToUniversalTime().Ticks } else { '' }), \$_.ExecutablePath }" 2>/dev/null};
+	my $ps = q{powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f \$_.ProcessId, \$_.ParentProcessId, \$_.Name, ((\$_.KernelModeTime + \$_.UserModeTime) / 10000000), \$_.PrivatePageCount, \$(if (\$_.CreationDate) { \$_.CreationDate.ToUniversalTime().Ticks } else { '' }), \$_.ExecutablePath }" 2>/dev/null};
 	my $out = `$ps`;
 	return status_win_parse_processes($out);
 }
 
-# Text lines "pid|parent|name|cpu_seconds|working_set|start_ticks|program_path" -> (\%cpu, \%ws, \%name, \%parent, \%born, \%path).
+# Text lines "pid|parent|name|cpu_seconds|private_bytes|start_ticks|program_path" -> (\%cpu, \%mem, \%name, \%parent, \%born, \%path).
 # A process without a start time is left out of %born, so it never counts as a known identity.
 sub status_win_parse_processes
 {
 	my ($out) = @_;
-	my (%cpu, %ws, %name, %parent, %born, %path);
+	my (%cpu, %mem, %name, %parent, %born, %path);
 	foreach my $line (split(/\r?\n/, defined $out ? $out : ''))
 	{
 		my @f = split(/\|/, $line, 7);
@@ -2902,11 +2905,11 @@ sub status_win_parse_processes
 		$name{$f[0]}   = $f[2];
 		$name{$f[0]}   =~ s/\.exe$//i;
 		$cpu{$f[0]}    = $f[3] + 0;
-		$ws{$f[0]}     = $f[4] + 0;
+		$mem{$f[0]}     = $f[4] + 0;
 		$born{$f[0]}   = $f[5] if (defined $f[5] && $f[5] =~ /^\d+$/);
 		$path{$f[0]}   = $f[6] if (defined $f[6] && $f[6] =~ /\S/);
 	}
-	return (\%cpu, \%ws, \%name, \%parent, \%born, \%path);
+	return (\%cpu, \%mem, \%name, \%parent, \%born, \%path);
 }
 
 # CPU time of every thread of the given processes: pid => { tid => 100 ns ticks }.
@@ -3248,17 +3251,17 @@ sub status_sample
 	# Two process snapshots one second apart. Each is timed from before to after the call, and the
 	# midpoint stands for the moment it was read, so the Get-Process run time does not skew the window.
 	my $t0 = Time::HiRes::time();
-	my ($cpu_a, $ws_a, $name_a, $parent_a, $born_a, $path_a) = status_win_proc_snapshot();
+	my ($cpu_a, $mem_a, $name_a, $parent_a, $born_a, $path_a) = status_win_proc_snapshot();
 	# The busiest-thread figure needs the thread times of the game processes at both ends of the window.
 	# The processes of a server are looked up first, then only their threads are read.
-	my $running_a = status_running_homes($ws_a, $parent_a, $path_a);
+	my $running_a = status_running_homes($mem_a, $parent_a, $path_a);
 	my @game_pids = map { @{ $_->{pids} } } values %$running_a;
 	my $threads_a = status_win_thread_snapshot(@game_pids);
 	my $t1 = Time::HiRes::time();
 	Time::HiRes::usleep(1000000);
 	my $t2 = Time::HiRes::time();
-	my ($cpu_b, $ws_b, $name_b, $parent_b, $born_b, $path_b) = status_win_proc_snapshot();
-	my $running_b = status_running_homes($ws_b, $parent_b, $path_b);
+	my ($cpu_b, $mem_b, $name_b, $parent_b, $born_b, $path_b) = status_win_proc_snapshot();
+	my $running_b = status_running_homes($mem_b, $parent_b, $path_b);
 	my $threads_b = status_win_thread_snapshot(@game_pids);
 	my $t3 = Time::HiRes::time();
 	my $elapsed = (($t2 + $t3) / 2) - (($t0 + $t1) / 2);
@@ -3280,12 +3283,12 @@ sub status_sample
 	}
 	my $cpu_scale = $machine_seconds > 0 ? 100 / $machine_seconds : 0;
 	my @top_cpu = status_top_five(\%cpu_delta, $name_b, $cpu_scale);
-	my @top_ram = status_top_five($ws_b, $name_b, 0);
+	my @top_ram = status_top_five($mem_b, $name_b, 0);
 	# 100 ns ticks one core gives in the window.
 	my $core_ticks = $elapsed * 10000000;
 	my %detail_a = status_win_cpu_detail($cpu_a, $born_a);
 	my %detail_b = status_win_cpu_detail($cpu_b, $born_b);
-	my @homes = status_home_lines($running_b, $running_a, \%cpu_delta, $cpu_scale, $ws_b,
+	my @homes = status_home_lines($running_b, $running_a, \%cpu_delta, $cpu_scale, $mem_b,
 		$threads_a, $threads_b, $core_ticks, \%detail_a, \%detail_b, $elapsed);
 
 	my $uptime = 0;
@@ -3355,7 +3358,7 @@ sub status_sample
 # Empty when the server is stopped.
 sub status_running_homes
 {
-	my ($ws, $parent, $paths) = @_;
+	my ($mem, $parent, $paths) = @_;
 	my %running;
 	opendir(my $dh, GAME_HOMES_WIN) or return \%running;
 	my @ids = sort { $a <=> $b } grep { /^\d+$/ && -e GAME_HOMES_WIN . "\\$_\\status" } readdir($dh);
@@ -3364,10 +3367,10 @@ sub status_running_homes
 	{
 		my $state = gm()->read_state($id);
 		my $bot = gm()->read_state("$id-bot");
-		my @tree = (status_pid_tree($state->{pid}, $ws, $parent), status_pid_tree($bot->{pid}, $ws, $parent));
+		my @tree = (status_pid_tree($state->{pid}, $mem, $parent), status_pid_tree($bot->{pid}, $mem, $parent));
 		# Only while the server is running; a stopped server has no process to find.
 		my @in_folder = $state->{pid} ? status_pids_under_dir(GAME_HOMES_WIN . "\\$id", $paths, 1) : ();
-		foreach my $pid (@in_folder) { push @tree, status_pid_tree($pid, $ws, $parent); }
+		foreach my $pid (@in_folder) { push @tree, status_pid_tree($pid, $mem, $parent); }
 		$running{$id} = {
 			dir   => Cygwin::win_to_posix_path(GAME_HOMES_WIN . "\\$id"),
 			state => $state->{state},
@@ -3398,7 +3401,7 @@ sub status_win_cpu_detail
 # Nothing is invented: a figure that could not be read for the whole window is left out.
 sub status_home_lines
 {
-	my ($running, $first_running, $cpu_delta, $cpu_scale, $ws, $threads1, $threads2, $core_ticks, $first_detail, $last_detail, $elapsed) = @_;
+	my ($running, $first_running, $cpu_delta, $cpu_scale, $mem, $threads1, $threads2, $core_ticks, $first_detail, $last_detail, $elapsed) = @_;
 	my @lines;
 	foreach my $id (sort { $a <=> $b } keys %$running)
 	{
@@ -3407,7 +3410,7 @@ sub status_home_lines
 		foreach my $pid (@{ $home->{pids} })
 		{
 			$cpu += ($cpu_delta->{$pid} || 0) * $cpu_scale;
-			$ram += $ws->{$pid} || 0;
+			$ram += $mem->{$pid} || 0;
 		}
 		my $main = status_main_thread_cores($home->{pids}, $threads1, $threads2, $core_ticks);
 		my ($disk, $disk_at) = status_home_disk($home->{dir});
@@ -3432,8 +3435,8 @@ sub status_home_lines
 # A process and all its children, only if the process is running now. Empty for a stopped server.
 sub status_pid_tree
 {
-	my ($root, $ws, $parent) = @_;
-	return () unless (defined $root && $root =~ /^\d+$/ && $root > 0 && exists $ws->{$root});
+	my ($root, $mem, $parent) = @_;
+	return () unless (defined $root && $root =~ /^\d+$/ && $root > 0 && exists $mem->{$root});
 	my @tree = ($root);
 	for (my $i = 0; $i < @tree; $i++)
 	{
