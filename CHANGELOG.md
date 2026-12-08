@@ -2,6 +2,11 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## Unreleased (2026-12-08)
+
+- **Container mode removed:** every game server runs the same way, natively as `gameserver`. The unused container boundary (`container_*` RPCs, `GSE/Container/Runtime.pm`, the `container_*` preferences) is gone.
+- `clone_home` no longer takes an owner: game files always belong to the agent account.
+
 ## Unreleased (2026-12-07)
 
 - **A new server could not be installed from the file repository:** the rsync installer refused a management home that did not exist yet ("management_home is not an existing directory"). It now creates the server's folder below an existing folder (gamefiles follows), the same layout as every server: `<home>/` for the agent's files and `<home>/gamefiles` for the game. A game change also leaves `<home>/gamefiles` in the fresh folder.

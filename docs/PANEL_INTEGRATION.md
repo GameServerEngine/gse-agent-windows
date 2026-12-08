@@ -74,67 +74,6 @@ The Windows agent exposes the same per-agent lifecycle operations as the Linux a
 - `agent_update_status` returns the latest `AgentScripts/agent_core_update_state.json` content.
 - `agent_version` returns OS, agent code build version, and install path.
 
-## Container Capability RPCs
-
-The Windows agent exposes an explicit container-native boundary for the
-`gse.container.v1` migration contract:
-
-- `container_capabilities`
-- `container_create`
-- `container_inspect`
-- `container_start`
-- `container_stop`
-- `container_restart`
-- `container_delete`
-
-These methods are separate from legacy game-process lifecycle RPCs. Existing
-Panel records must continue to call `universal_start`, `stop_server`,
-`restart_server`, and `server_status` unless the Panel has explicitly marked a
-record or allocation as container mode.
-
-`container_capabilities` is readable while the runtime is disabled so the Panel
-can detect installed support and decide whether a host is eligible for a live
-proof of concept. Mutating container methods require
-`container_runtime_enabled => '1'` in `AgentScripts/Cfg/Preferences.pm`; the
-default template is disabled. The current implementation supports only the
-Docker adapter and only create/inspect/start/stop/restart/delete. Logs,
-console, files, backup/restore points, health monitoring, resource proof, and
-port-overlap enforcement remain later migration phases documented in
-[`CONTAINER_AGENT_MIGRATION_ROADMAP.md`](CONTAINER_AGENT_MIGRATION_ROADMAP.md).
-
-Panel dependencies for later phases:
-
-- add wrapper methods for `container_capabilities` and each enabled
-  `container_*` RPC
-- store a container mode switch or allocation type before invoking container
-  lifecycle
-- send the `gse.container.v1` JSON request body with target allocation ID,
-  owner ID, idempotency key, assigned TCP/UDP blocks, resources, volumes, image
-  metadata, and health policy
-- keep legacy records on legacy RPCs until an explicit compatibility migration
-  is approved
-
-Start, Stop, Force Stop and Restart go through the shared game manager (`AgentScripts/GameManager.pm`, the same
-file in the Linux agent; the Windows process handling is in `GameManagerWin.pm`). Start does not change the Panel
-command shape. The Panel `home_path` argument is the server-ID `management_home`; the game runs from
-`<management_home>/gamefiles` and the game manager keeps its state file (`status`) and the generated
-`serverStart.bat` in `management_home`. Start frees the assigned port, launches `cmd.exe /c serverStart.bat`
-through WMI, and returns once the launch succeeded; the game manager's check then confirms the port (RUNNING) or
-counts a failed attempt. Stop records desired STOPPED, kills the launcher tree, the game and the port owner, and
-returns 0 only when the port is free (1 when it is still in use). Every state change (start confirmed, crash,
-automatic restart, failed start, stop) is sent to the Panel as an agent event; see `AGENT_ACTIVITY_EVENTS.md`.
-
-Existing game XML tokens `{GAME_HOME_DIR}` and `{GAME_HOME_DIR_WINDOWS}` still resolve to the game payload root
-for compatibility. New Panel phases should use `{MANAGEMENT_HOME_DIR}` or `{MANAGEMENT_HOME_DIR_WINDOWS}` only
-when generated commands intentionally reference lifecycle management files.
-
-Install/update/content RPCs should send `game_key` in the next Panel phase so
-the Windows agent can resolve payload destinations under `game_root`. Until
-those RPCs are updated, Windows preserves temporary compatibility by treating
-the supplied path as the payload root and logging that fallback. The agent does
-not migrate existing homes. No automatic or manual migration tooling is part of
-this contract; operators manually rearrange homes.
-
 ## Server Content Runtime
 
 Windows now mirrors the Linux server-content runtime layout for server-owned sidecars, bots, hooks, and generated content helpers:
@@ -183,8 +122,7 @@ Once a day at a quiet moment (load under a quarter of the cores; after 30 hours 
 priority: a one-second single-thread SHA-256 score, 8 MB written and flushed on the game drive and 32
 flushed 4 KB writes. Kept in `baseline.json` in the agent folder.
 
-The Linux agent sends the same lines, plus `container.<n>=` lines for Docker containers that do
-not belong to a game server.
+The Linux agent sends the same lines.
 
 ### Resource telemetry (version 2), same shape as Linux
 
