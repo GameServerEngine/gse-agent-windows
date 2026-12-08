@@ -193,11 +193,8 @@ if (-not $existingUser) {
     Say "Creating the Windows user $AgentUser"
     New-LocalUser -Name $AgentUser -Password $securePassword -AccountNeverExpires -PasswordNeverExpires -Description "GSE agent" | Out-Null
 }
-$adminGroup = (New-Object Security.Principal.SecurityIdentifier "S-1-5-32-544").Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
-$user = Get-LocalUser -Name $AgentUser
-if (-not (Get-LocalGroupMember -Group $adminGroup | Where-Object { $_.SID -eq $user.SID })) {
-    Add-LocalGroupMember -Group $adminGroup -Member $AgentUser
-}
+# The agent's account is an ordinary user. Its only administrator jobs go through the GSE-Root service, installed
+# below by root-helper/install-root-helper.sh (which also takes the account out of Administrators on a reinstall).
 & "$AgentDir\tools\ntrights.exe" +r SeServiceLogonRight -u $AgentUser | Out-Null
 & icacls.exe $AgentDir /grant "${AgentUser}:(OI)(CI)F" /T /C /Q | Out-Null
 
@@ -262,6 +259,10 @@ foreach ($port in $AgentPort, $FtpPort) {
         New-NetFirewallRule -DisplayName $rule -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port | Out-Null
     }
 }
+
+Say "Installing the GSE-Root service (the agent's only administrator rights)"
+& "$AgentDir\bin\bash.exe" --login /root-helper/install-root-helper.sh $AgentUser $ServiceName
+if ($LASTEXITCODE -ne 0) { Fail "root-helper/install-root-helper.sh failed." }
 
 Say "Starting $ServiceName"
 Start-Service $ServiceName

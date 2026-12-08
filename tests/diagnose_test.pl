@@ -7,7 +7,7 @@ use FindBin qw($Bin);
 use lib "$Bin/../AgentScripts";
 use File::Temp qw(tempdir);
 use GSE::Diagnose qw(build_report redact_line agent_log_lines log_entry);
-use GSE::DiagnoseWin qw(port_rows parse_tasklist_names split_icacls_by_known_paths permission_rows parse_ps_numbers);
+use GSE::DiagnoseWin qw(port_rows parse_tasklist_names permission_rows parse_ps_numbers);
 
 my $failures = 0;
 sub check { my ($ok, $name) = @_; print(($ok ? "ok" : "FAIL") . " - $name\n"); $failures++ unless $ok; }
@@ -106,28 +106,22 @@ check($rows[1]{proto} eq 'udp' && $rows[1]{listening} && $rows[1]{owner_pid} == 
 check(!$rows[0]{listening} && !$rows[1]{listening} && $rows[0]{owner_pid} == 0, 'a free port is not listening');
 check(parse_tasklist_names(qq("a b.exe","12","Console","1","1 K"\n))->{12} eq 'a b.exe', 'tasklist names with spaces');
 
-my $folder = 'C:\GSE\home\52\gamefiles';
-my $listing = "$folder\\server.exe GAME3\\gameserver:(DENY)(W,DC)\n"
-	. "                      NT AUTHORITY\\SYSTEM:(I)(F)\n"
-	. "$folder\\ok.dll GAME3\\gameserver:(DENY)(WD,AD,WEA,WA)\n"
-	. "                      NULL SID:(DENY)(Rc,S,DC)\n"
-	. "$folder\\other.dll NULL SID:(DENY)(Rc,S,DC)\n\nSuccessfully processed 3 files; Failed processing 0 files\n";
-my $blocks = split_icacls_by_known_paths($listing, "$folder\\server.exe", "$folder\\ok.dll", "$folder\\other.dll");
-check(keys(%$blocks) == 3 && $blocks->{"$folder\\server.exe"} =~ /SYSTEM/ && $blocks->{"$folder\\ok.dll"} =~ /NULL SID/, 'icacls output is cut into one block per file');
-
 my $home_win = 'C:\GSE\home\52';
 my $game = "$home_win\\gamefiles";
 my %folder = ($game => [qw(server.exe ok.dll readme.txt @mod)], "$game\\\@mod" => ['a.pbo']);
-my %icacls = (
-	"$game\\*" => "$game\\server.exe GAME3\\gameserver:(DENY)(W,DC)\n   NT AUTHORITY\\SYSTEM:(I)(F)\n$game\\ok.dll GAME3\\gameserver:(DENY)(WD,AD,WEA,WA)\n",
-	"$game\\\@mod\\*" => "$game\\\@mod\\a.pbo GAME3\\gameserver:(DENY)(Rc,S)\n",
-);
+# Access entries as GSE::FileLock::parse_acl_lines gives them: a blocking generic write deny on the exec file,
+# the lock on ok.dll (not blocking) and a read control deny on the mod file.
+my (%acl, @asked);
+$acl{"$game\\server.exe"} = [ { who => 'GAME3\\gameserver', type => 'Deny', mask => 1048854 } ];
+$acl{"$game\\ok.dll"}     = [ { who => 'GAME3\\gameserver', type => 'Deny', mask => 786710 } ];
+$acl{"$game\\\@mod\\a.pbo"} = [ { who => 'GAME3\\gameserver', type => 'Deny', mask => 1179926 } ];
 my @perm = permission_rows(
 	home_path => $home_win, game_path => $game, exec_file => "$game\\server.exe", lock_files => [], account => 'gameserver',
-	icacls => sub { return $icacls{ $_[0] } // ''; },
+	acl => sub { push @asked, [@_]; return \%acl; },
 	is_dir => sub { return exists $folder{ $_[0] }; },
 	list_dir => sub { return @{ $folder{ $_[0] } || [] }; });
-check(@perm == 2, 'two blocked files are found, the clean ones are not reported');
+check(@perm == 2, 'two blocked files are found, the clean ones (the lock too) are not reported');
+check(@asked == 1 && @{ $asked[0] } == 3, 'one read of the entries of every checked file');
 check($perm[0]{path} eq 'gamefiles/@mod/a.pbo' && $perm[0]{problem} eq 'read_blocked', 'a mod file is read_blocked with a path relative to the home');
 check($perm[1]{path} eq 'gamefiles/server.exe' && $perm[1]{problem} eq 'exec_blocked' && $perm[1]{detail} =~ /gameserver/, 'the exec file is exec_blocked');
 check(parse_ps_numbers('Free=1024 Total=2048')->{Total} == 2048, 'PowerShell numbers are parsed');

@@ -1,58 +1,52 @@
-# Permissions of a game home on Windows
+# Permissions on a Windows agent
 
-Every game server lives in a home folder (`C:\GSE\Agent\home\gameserver\<home id>`). The agent must be able to read and
-write all of it (start scripts, configs, installs and updates, the file manager), and so must anything else that works in
-the home, such as the FTP service. Nobody else should.
+The agent runs as its own account (`gameserver`), which is an ordinary user: not in Administrators. Every game server
+runs as that account too. The few jobs that need administrator rights go through the **GSE-Root** service
+(`root-helper/gse-root.pl`, LocalSystem), the Windows counterpart of `gse-root` on Linux. It is installed by
+`root-helper/install-root-helper.sh`, which both installers run, and which can be run again at any time
+(`bash /root-helper/install-root-helper.sh gameserver GSE-Agent` as an administrator).
 
-## Who gets access
+## The jobs of GSE-Root
 
-| Account | Why |
-| --- | --- |
-| SYSTEM and the Administrators group | Given by SID, so it works whatever the service account is called. |
-| The account the agent runs as | `SYSTEM` when the service uses LocalSystem, or the named account chosen in the installer. |
-| Any account that already has full control of the home | For example the account the FTP service runs as (`gameserver` on game3). It keeps full control. |
+| Job | Used by | What it does |
+| --- | --- | --- |
+| `lock PATH`, `unlock PATH` | lock lists, start check | lock: owner Administrators, deny write, change permissions and take ownership for `gameserver`; read and run stay allowed. unlock: the file inherits its folder again, owner `gameserver`. |
+| `fix-home PATH [isolate]` | `take_ownership` (before every start, after installs) | owner Administrators for the whole server folder, every file inherits it again, full control for SYSTEM, Administrators and `gameserver`; with `windows_home_acl_isolation` on, inheritance and the broad groups are removed from the folder. |
+| `reboot` | the panel's reboot | restart in 10 seconds, at most once an hour. |
 
-With `windows_home_acl_isolation` on (the default, `Cfg/Preferences.pm`), Everyone, Authenticated Users, Users and Guests are
-also removed from the home folder.
+PATH must be inside a game server folder (`/home/gameserver/<id>`), with no `..` and no link or junction on the way.
+Requests come over a local socket that only `gameserver` can open (the socket file's permissions, and the peer account
+is checked again). Each request is logged to `/root-helper/run/gse-root.log`. The agent's side is `GSE::RootClient`;
+shell scripts use `perl /AgentScripts/gse_root_client.pl JOB ARGS`.
 
-## What the agent does, and when
+Every job takes ownership of the file or folder first: files the agent writes carry Cygwin's own entries, owned by
+`gameserver`, which even SYSTEM may not change without taking ownership (found on game3 on 2026-12-08).
 
-`take_ownership` in `agent_core.pl` runs before every panel-initiated start of a game and after installs. It asks
-`GSE::HomeAcl::plan_for_home` for the commands and runs them:
+## What else the installer sets
 
-1. `takeown /F <home> /R /A /D Y`: ownership goes to the Administrators group.
-2. `icacls <home> /reset /T /C /Q`: every file and folder inherits from the home folder again. This removes odd entries,
-   such as the Cygwin-style ones that files copied in by Cygwin tools carry.
-3. `icacls <home> /grant:r` for SYSTEM, Administrators and the accounts above, with `(OI)(CI)F`, on the **home folder only**.
-4. With isolation on: `icacls <home> /inheritance:r` and `/remove:g` for the broad groups, on the **home folder only**.
+* `gameserver` may start and stop its own service (agent restart and self-update), and nothing else of the service.
+* `gameserver` is in Performance Monitor Users (CPU counters).
+* The install root (`C:\GSE\Agent`) and Cygwin's system folders (`bin`, `lib`, `usr`, `sbin`, `etc`, `root-helper`)
+  belong to Administrators; other accounts may only read and run them. GSE-Root runs Cygwin's perl as SYSTEM, so
+  `gameserver` must not be able to change those files.
+* `gameserver` may change its own folders: `AgentScripts`, `home/gameserver`, `restic-jobs`, `backups` and `etc/ftp`
+  (closed to every other account: agent key, passwords, game files) and `tmp`, `var`, `logs`, `watchdog`, `scripts`,
+  `dev`. Every file in them is taken over and reset once, because Cygwin-style entries block a plain grant.
 
-The files then inherit exactly the entries of the home folder.
+## Locks and the start check
 
-## Why the order and the "home folder only" matter
+icacls cannot tell a lock from a deny that stops a game from starting: it prints both a lock and a generic write deny
+as `(W)`. The start check and `diagnose_home` therefore read the exact rights with PowerShell `Get-Acl`
+(`GSE::FileLock`): a deny of the agent's account blocks only when it takes read, execute, read control, synchronize or a
+generic right. A locked file can still be renamed or deleted through its folder (Windows has no per-file way to stop
+that while the folder stays writable).
 
-Found on game3 on 2026-11-27, after the agent was switched from `gameserver` to LocalSystem. The old routine ran
-`takeown /U <user>` and `icacls <home> /inheritance:r /grant:r <user>:(OI)(CI)F /T`:
+## Logging in
 
-* `takeown /U` is only valid together with `/S` (a remote computer), so it always failed ("Invalid syntax"). That went
-  unnoticed while the agent was the owner of the files.
-* `/inheritance:r` with `/T` removes the inherited entries from every file. Those were the only entries that gave the agent
-  access, and the explicit grant did not replace them, so files ended up with no entries at all. The owner can repair
-  that; any other account, including SYSTEM, cannot. Homes 49 to 52 were fine because they had been reset while the agent
-  was `gameserver`; home 951 was created by a copy with Cygwin-style entries and was never repaired, so SYSTEM could not
-  write 146 of 150 sampled files in it, nor any `server.cfg`.
-
-On a new install with LocalSystem the old routine would have locked the agent out of every file of a home on the second start.
-
-## Checking a home by hand
-
-`icacls "<home>"` should list full control `(OI)(CI)(F)` for SYSTEM, Administrators and the FTP account, and nothing for Users
-or Everyone. A file inside should list the same entries as inherited, `(I)(F)`.
-
-To repair a home by hand, run the commands the agent would run, from a SYSTEM or administrator prompt:
-`perl -I AgentScripts -MGSE::HomeAcl=plan_for_home -e 'print "$_\n" for plan_for_home(path => $ARGV[0], running_user => "SYSTEM", isolate => 1)' "<home>"`
-prints them. Save the old entries first with `icacls "<home>" /save acls.txt /T /C`.
+Windows OpenSSH gives administrators their keys from `administrators_authorized_keys`, so `gameserver` can no longer log
+in that way. Use an administrator account (for example `leroy`) for maintenance.
 
 ## Tests
 
-`tests/home_acl_test.pl` (no Windows needed) covers the account detection, the exact commands and their order, the shell
-quoting, and that `agent_core.pl` never goes back to `takeown /U` or to `/inheritance:r` with `/T`.
+`tests/gse_root_test.pl` (argument checks and the exact icacls runs), `tests/file_lock_test.pl` (Get-Acl output read on
+game3), `tests/diagnose_test.pl`. No Windows needed.

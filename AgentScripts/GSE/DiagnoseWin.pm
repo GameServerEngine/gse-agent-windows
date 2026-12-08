@@ -1,15 +1,15 @@
 package GSE::DiagnoseWin;
 
 # The Windows half of diagnose_home: collects plain facts for GSE::Diagnose. Read-only: it only reads folders and
-# runs `icacls <file>`, `netstat -ano` and `tasklist` (to look), never to change anything.
+# reads file permissions (PowerShell Get-Acl), runs `netstat -ano` and `tasklist` (to look), never to change anything.
 # The parsers take text, so tests/diagnose_test.pl runs them with captured output and no Windows host.
 
 use strict;
 use warnings;
 use Exporter 'import';
-use GSE::FileLock qw(icacls_blocking_denies);
+use GSE::FileLock qw(blocking_denies);
 
-our @EXPORT_OK = qw(parse_netstat_listeners parse_tasklist_names split_icacls_by_known_paths
+our @EXPORT_OK = qw(parse_netstat_listeners parse_tasklist_names
 	permission_rows port_rows parse_ps_numbers);
 
 # Rows of `netstat -ano` for one port: a list of {proto, listening, owner_pid}. Always one row per protocol
@@ -47,25 +47,12 @@ sub port_rows {
 	return map { { port => $port + 0, %$_, owner_name => $names->{ $_->{owner_pid} } // '' } } parse_netstat_listeners($netstat_text, $port);
 }
 
-# Cuts the output of `icacls <folder>\*` into one text per file. A block starts at a line that begins with one of the
-# known paths (that is how the file name is told from an account name that has spaces); the following lines belong to it.
-sub split_icacls_by_known_paths {
-	my ($text, @paths) = @_;
-	my (%blocks, $current);
-	foreach my $line (split /\r?\n/, $text // '') {
-		my ($match) = sort { length($b) <=> length($a) } grep { index(lc $line, lc $_) == 0 } @paths;
-		$current = $match if defined $match;
-		$blocks{$current} .= "$line\n" if defined $current;
-	}
-	return \%blocks;
-}
-
 # Permission problems of one home. Arguments:
 #   home_path, game_path     Windows paths
 #   exec_file                the game program
 #   lock_files               Windows paths of the files in the lock list
 #   account                  the agent account
-#   icacls                   code reference: icacls output for a path or a pattern like C:\x\*
+#   acl                      code reference: paths -> {path => [access entries]} (GSE::FileLock::parse_acl_lines)
 #   list_dir                 code reference: names in a folder
 #   is_dir                   code reference: true for a folder
 # Checked: the exec file, every *.exe and *.dll at the top of the game folder, the top level of every @mod folder
@@ -87,20 +74,11 @@ sub permission_rows {
 	}
 	$problem_of{$_} ||= 'read_blocked' foreach @{ $in{lock_files} || [] };
 
-	# One icacls run per folder lists every file in it. Files outside those folders get their own run.
-	my %text_of;
-	foreach my $folder (@folders) {
-		my @inside = grep { (my $p = $_) =~ s/\\[^\\]*\z//; lc $p eq lc $folder } keys %problem_of;
-		next unless @inside;
-		%text_of = (%text_of, %{ split_icacls_by_known_paths($in{icacls}->("$folder\\*"), @inside) });
-	}
-	foreach my $path (grep { !exists $text_of{$_} } keys %problem_of) {
-		$text_of{$path} = $in{icacls}->($path);
-	}
-
+	# One PowerShell call reads the entries of every file.
+	my $acl = $in{acl}->(sort keys %problem_of);
 	my @rows;
 	foreach my $path (sort keys %problem_of) {
-		my @denies = icacls_blocking_denies($text_of{$path}, $path, $in{account});
+		my @denies = blocking_denies($acl->{$path}, $in{account});
 		next unless @denies;
 		push @rows, { path => _relative_to($in{home_path}, $path), problem => $problem_of{$path}, detail => "deny entry for $in{account}: " . join(' ', @denies) };
 	}

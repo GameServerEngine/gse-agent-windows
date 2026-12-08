@@ -756,12 +756,6 @@ function Resolve-AgentAccountName {
     Write-Log "Service account=$Script:AgentAccountName"
 }
 
-function Get-AdministratorsGroupName {
-    $sid = New-Object System.Security.Principal.SecurityIdentifier "S-1-5-32-544"
-    $account = $sid.Translate([System.Security.Principal.NTAccount]).Value
-    return ($account -split "\\")[-1]
-}
-
 function Ensure-AgentAccount {
     Resolve-AgentAccountName
     $accountName = $Script:AgentAccountName
@@ -788,15 +782,8 @@ function Ensure-AgentAccount {
         Enable-LocalUser -Name $accountName
     }
 
-    $localUser = Get-LocalUser -Name $accountName -ErrorAction Stop
-    $adminGroup = Get-AdministratorsGroupName
-    $isAdmin = Get-LocalGroupMember -Group $adminGroup -ErrorAction Stop | Where-Object { $_.SID -eq $localUser.SID } | Select-Object -First 1
-    if (-not $isAdmin) {
-        Add-LocalGroupMember -Group $adminGroup -Member "$env:COMPUTERNAME\$accountName"
-        Write-Log "Added $accountName to local Administrators."
-    } else {
-        Write-Log "$accountName is already a local Administrator."
-    }
+    # The agent's account is an ordinary user: Install-RootHelper takes it out of Administrators and installs
+    # the GSE-Root service, which does its few administrator jobs.
 
     $ntrights = Join-Path $InstallPath "tools\ntrights.exe"
     if (Test-Path $ntrights) {
@@ -1359,6 +1346,15 @@ function Ensure-AgentFirewallRules {
     }
 }
 
+function Install-RootHelper {
+    if (Test-LocalSystemAccount $Script:AgentAccountName) {
+        throw "The agent must run as its own account (gameserver), not LocalSystem: GSE-Root gives it only the administrator jobs it needs."
+    }
+    $bash = Join-Path $InstallPath "bin\bash.exe"
+    Write-Log "Installing the GSE-Root service (the agent's only administrator rights)"
+    Invoke-Checked -FilePath $bash -Arguments @("--login", "/root-helper/install-root-helper.sh", $Script:AgentAccountName, $ServiceName) -DisplayArguments "--login /root-helper/install-root-helper.sh $Script:AgentAccountName $ServiceName"
+}
+
 function Start-AgentService {
     Write-Log "Starting service $ServiceName"
     Invoke-ScChecked -Arguments @("start", $ServiceName) | Out-Host
@@ -1433,6 +1429,7 @@ function Invoke-InstallOrRepair {
     Write-AgentConfiguration
     Validate-AgentSyntax
     Register-AgentService -PlainPassword $password
+    Install-RootHelper
     Ensure-AgentFirewallRules
     Start-AgentService
     Install-FtpServiceIfWanted -PlainPassword $password
@@ -1455,6 +1452,7 @@ function Invoke-Reconfigure {
     Write-AgentConfiguration
     Validate-AgentSyntax
     Register-AgentService -PlainPassword $password
+    Install-RootHelper
     Ensure-AgentFirewallRules
     Start-AgentService
     Install-FtpServiceIfWanted -PlainPassword $password

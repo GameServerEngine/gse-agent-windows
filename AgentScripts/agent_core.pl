@@ -72,8 +72,8 @@ use Digest::SHA qw(hmac_sha256_hex);
 use Sys::Hostname qw(hostname);
 use File::Spec;
 use POSIX ();
-use GSE::HomeAcl qw(plan_for_home);
-use GSE::FileLock qw(lock_icacls_commands icacls_blocking_denies);
+use GSE::FileLock qw(acl_script parse_acl_lines blocking_denies);
+use GSE::RootClient qw(gse_root);  # the agent's only administrator jobs (root-helper/gse-root.pl, GSE-Root service)
 use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Linux agent)
 use GSE::Diagnose ();    # read-only home check, shared with the Linux agent
 use GSE::DiagnoseWin ();  # the Windows part of it
@@ -1932,9 +1932,9 @@ sub writefile
 sub rebootnow
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	system('shutdown -r -t 10');
-	logger "Scheduled system reboot to occur in 10 seconds successfully!";
-	return 1;
+	my ($code, $text) = gse_root('reboot');
+	logger "Reboot: $text";
+	return $code == 0 ? 1 : 0;
 }
 
 # Determine the os of the agent machine.
@@ -4279,32 +4279,25 @@ sub stop_fastdl_without_decrypt
 }
 
 sub take_ownership{
-	# Gives SYSTEM, Administrators, the account running the agent and any account that already has full control of the
-	# home (for example the account the FTP service runs as) full control of it. With windows_home_acl_isolation on it
-	# also takes the broad groups (Everyone, Users, ...) off. The commands and why they are in this order are in
-	# GSE::HomeAcl. With $action "str" the commands are returned as text (for install scripts) instead of being run.
+	# Gives the game server folder its permissions through the GSE-Root service (fix-home): SYSTEM, Administrators and
+	# the agent's account get full control; with windows_home_acl_isolation on the broad groups (Everyone, Users, ...)
+	# are also taken off. The agent's account cannot take ownership itself (it is not an administrator).
+	# With $action "str" the command is returned as text (for install scripts) instead of being run.
 	my ($home_path, $action) = @_;
 
 	return 1 unless (defined $home_path && $home_path ne "" && -e "$home_path");
-	my $windows_home_path = clean(`cygpath -wa $home_path`);
-	return 1 if $windows_home_path eq "";
-
-	my @commands = plan_for_home(
-		path         => $windows_home_path,
-		running_user => USER_RUNNING_SCRIPT,
-		isolate      => (WINDOWS_HOME_ACL_ISOLATION eq "1" ? 1 : 0),
-	);
+	my $cyg_path = agent_unix_path($home_path);
+	return 1 if $cyg_path eq "";
+	$cyg_path =~ s{/+$}{};
+	my @args = ('fix-home', $cyg_path, (WINDOWS_HOME_ACL_ISOLATION eq "1" ? ('isolate') : ()));
 
 	if(defined $action && $action eq "str"){
-		return join("", map { $_ . " >/dev/null 2>&1\n" } @commands);
+		(my $quoted = $cyg_path) =~ s/'/'\\''/g;
+		return "perl " . AGENT_RUN_DIR . "/gse_root_client.pl " . join(' ', $args[0], "'$quoted'", @args[2 .. $#args]) . " >/dev/null 2>&1\n";
 	}
 
-	logger "Fixing permissions of $windows_home_path (agent running as " . USER_RUNNING_SCRIPT . ")";
-	foreach my $command (@commands){
-		my $status = system($command . " >/dev/null 2>&1");
-		logger "Permissions command failed with exit code " . ($status >> 8) . ": $command" if($status != 0);
-	}
-
+	my ($code, $text) = gse_root(@args);
+	logger "Fixing permissions of $cyg_path: $text" . ($code == 0 ? '' : " (gse-root code $code)");
 	return 1;
 }
 
@@ -4587,7 +4580,7 @@ sub diag_run
 	return unsupported_on_this_host_response();
 }
 
-# Locks or unlocks files of a game home with icacls (see GSE::FileLock). Same inputs and reply as the Linux agent:
+# Locks or unlocks files of a game home through the GSE-Root service (root-helper/gse-root.pl). Same inputs and reply as the Linux agent:
 # the reply is an empty string. Lines outside the home are refused and logged.
 sub lock_additional_files
 {
@@ -4618,19 +4611,27 @@ sub lock_one_file
 {
 	my ($path, $action) = @_;
 	return unless(-e $path);
-	my $windows_path = agent_win_path($path);
-	return if($windows_path eq "");
-	run_lock_commands($windows_path, $action);
+	run_lock_commands($path, $action);
 }
 
+# The absolute Cygwin form of a Cygwin or Windows path ('' when cygpath fails). No shell is involved.
+sub agent_unix_path
+{
+	my ($path) = @_;
+	open(my $fh, '-|', 'cygpath', '-ua', $path) or return '';
+	my $out = <$fh>;
+	close $fh;
+	return defined $out ? clean($out) : '';
+}
+
+# Lock or unlock one file (a Cygwin or Windows path) through the GSE-Root service.
 sub run_lock_commands
 {
-	my ($windows_path, $action) = @_;
-	foreach my $arguments (lock_icacls_commands($windows_path, USER_RUNNING_SCRIPT, $action))
-	{
-		my $status = system('icacls', @$arguments);
-		logger "icacls failed with exit code " . ($status >> 8) . " for $windows_path", 1 if($status != 0);
-	}
+	my ($path, $action) = @_;
+	my $cyg_path = agent_unix_path($path);
+	return if($cyg_path eq "");
+	my ($code, $text) = gse_root($action eq 'lock' ? 'lock' : 'unlock', $cyg_path);
+	logger "$action of $cyg_path failed (gse-root code $code): $text", 1 if($code != 0);
 }
 
 # The locked files of a home are written to <agent>/locklists/<home id>.txt (one relative path per line),
@@ -4708,7 +4709,7 @@ sub diagnose_facts
 	my %locked = map { my $r = $_; $r =~ s{/}{\\}g; ("$home\\$r" => 1) } read_lock_list($home);
 	my @permissions = GSE::DiagnoseWin::permission_rows(
 		home_path => $home, game_path => $game_path, exec_file => $exe, lock_files => [ sort keys %locked ],
-		account => USER_RUNNING_SCRIPT, icacls => \&icacls_text,
+		account => USER_RUNNING_SCRIPT, acl => \&acl_of,
 		is_dir => sub { return -d $_[0]; },
 		list_dir => sub { opendir(my $dh, $_[0]) or return (); return grep { !/^\.\.?\z/ } readdir($dh); });
 
@@ -4759,15 +4760,19 @@ sub diagnose_facts
 	};
 }
 
-# The text `icacls <windows path>` prints ('' when it cannot run). List-form open: no shell is involved.
-sub icacls_text
+# The access entries of Windows paths, read with one PowerShell call (see GSE::FileLock):
+# {path => [ {who, type, mask}, ... ]}. A path PowerShell cannot read is missing.
+sub acl_of
 {
-	my ($windows_path) = @_;
-	open(my $fh, '-|', 'icacls', $windows_path) or return '';
-	local $/;
-	my $out = <$fh>;
-	close($fh);
-	return defined $out ? $out : '';
+	my (@windows_paths) = @_;
+	my %acl;
+	# A few dozen paths per call keep the encoded PowerShell command well under the command line limit.
+	while (my @batch = splice(@windows_paths, 0, 40))
+	{
+		my ($out) = GameManagerWin::run_ps(acl_script(@batch));
+		%acl = (%acl, %{ parse_acl_lines($out) });
+	}
+	return \%acl;
 }
 
 # Start check (the pre_start_check of the game manager). A deny entry of the agent account that blocks starting or
@@ -4797,13 +4802,13 @@ sub heal_blocking_deny
 {
 	my ($windows_file, $in_lock_list) = @_;
 	my $account = USER_RUNNING_SCRIPT;
-	my @denies = icacls_blocking_denies(icacls_text($windows_file), $windows_file, $account);
+	my @denies = blocking_denies(acl_of($windows_file)->{$windows_file}, $account);
 	return undef unless(@denies);
 
 	logger "Start check: $windows_file has a deny entry for $account that stops it from starting (" . join(' ', @denies) . "); removing it.";
-	system('icacls', $windows_file, '/remove:d', $account, '/C', '/Q');
+	run_lock_commands($windows_file, 'unlock');
 	run_lock_commands($windows_file, 'lock') if($in_lock_list);
-	return undef unless(icacls_blocking_denies(icacls_text($windows_file), $windows_file, $account));
+	return undef unless(blocking_denies(acl_of($windows_file)->{$windows_file}, $account));
 	return "start blocked: $windows_file denies execute for $account";
 }
 

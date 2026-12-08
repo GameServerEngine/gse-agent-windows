@@ -1,77 +1,57 @@
 package GSE::FileLock;
-
-# Locking single files of a game home on Windows (the Windows version of "chattr +i" on Linux).
+# Permission checks of game files on Windows. Locking itself is done by the GSE-Root service
+# (root-helper/gse-root.pl): lock = owner Administrators and a deny of write, change permissions and take ownership
+# for the agent's account; read and run stay allowed, so the game can still load the file.
 #
-# Lock   = nobody running as the agent account can append to, write to or replace the file. The agent account is also
-#          the account of the FTP virtual users (see ftp_mgr in agent_core.pl) and of the game, so one deny entry
-#          covers the customer's FTP login. Read and execute stay allowed, so the game can still load the file.
-# Unlock = icacls /reset, the file inherits the permissions of its folder again (this also removes the deny entry).
-#
-# This module builds argument lists and reads icacls text. The path check (safe_relative_lock_path) lives in GSE::LockList.
-# It never runs icacls, so it can be tested without Windows.
+# The start check and diagnose_home need to know whether a deny entry stops the agent's account from reading or
+# starting a file. icacls cannot tell: it prints a lock (WD,AD,WEA,WA) and a blocking generic write deny the same
+# way, "(W)" (checked on game3 on 2026-12-08). So the entries are read with PowerShell Get-Acl, which gives the exact
+# rights as a number (acl_script builds that script, parse_acl_lines reads its output). Nothing here runs a program,
+# so it can be tested without Windows.
 
 use strict;
 use warnings;
 use Exporter 'import';
 use GSE::LockList qw(safe_relative_lock_path);
 
-our @EXPORT_OK = qw(safe_relative_lock_path lock_icacls_commands icacls_blocking_denies);
+our @EXPORT_OK = qw(safe_relative_lock_path acl_script parse_acl_lines blocking_denies);
 
-# The deny rights of a lock. Tested on game3 on 2026-12-05 with copies of whoami.exe, denying the account that runs them:
-#   deny (W)                       -> the program does NOT start (exit code 5, "Access is denied").
-#                                     The generic W also carries READ_CONTROL and SYNCHRONIZE, which a start needs.
-#   deny (W,D) or (WD,AD,WEA,WA,D) -> does NOT start.
-#   deny (WD,AD,WEA,WA)            -> starts fine; append and replace (copy over) are denied.
-#                                     Delete still works through the folder (accepted for now).
-# So the lock names the four single write rights and nothing else.
-use constant LOCK_RIGHTS => '(WD,AD,WEA,WA)';
+# Rights a deny must not take from the agent's account, or the file cannot be read or started:
+# read data, execute, read control and synchronize (a start needs both), and the generic rights.
+use constant BLOCKING_MASK => 0x1 | 0x20 | 0x20000 | 0x100000 | 0xF0000000;
 
-# The icacls argument lists (one array reference per icacls run) for one file.
-# $windows_path is the file as a Windows path, $account the agent account, $action is "lock" or anything else for unlock.
-sub lock_icacls_commands {
-	my ($windows_path, $account, $action) = @_;
+sub _ps_quote { my ($t) = @_; $t =~ s/'/''/g; return "'$t'"; }
 
-	if ($action ne 'lock') {
-		return ([$windows_path, '/reset', '/C', '/Q']);
-	}
-	return (
-		# Keep the inherited entries as normal entries, then stop inheriting.
-		[$windows_path, '/inheritance:d', '/C', '/Q'],
-		# Remove old deny entries of this account first. Files locked by older agents carry (DENY)(W,DC) or (W,D),
-		# which stop the game from starting; the next lock heals them.
-		[$windows_path, '/remove:d', $account, '/C', '/Q'],
-		[$windows_path, '/deny', $account . ':' . LOCK_RIGHTS, '/C', '/Q'],
-	);
+# PowerShell that prints one line per access entry of each path: path TAB account TAB Allow|Deny TAB rights (number).
+sub acl_script {
+	my (@paths) = @_;
+	my $list = join(',', map { _ps_quote($_) } @paths);
+	return "foreach (\$p in \@($list)) { try { \$a = Get-Acl -LiteralPath \$p -ErrorAction Stop } catch { continue }; "
+		. "foreach (\$r in \$a.Access) { \"\$p`t\$(\$r.IdentityReference)`t\$(\$r.AccessControlType)`t\$([int64]\$r.FileSystemRights)\" } }";
 }
 
-# The rights of a DENY entry that stop a program from starting or being read. A deny with any of them is a blocking deny.
-my %BLOCKING_RIGHTS = map { $_ => 1 } qw(W D X RX R S RC GW GR GE GA F M);
-
-# Reads the text `icacls <file>` prints and returns the deny entries of the agent account that block starting or
-# reading the file, for example "GAME3\gameserver:(DENY)(W,DC)". Returns an empty list when nothing blocks.
-# $path is the path given to icacls (it is printed in front of the first entry and is cut off).
-# Entries of other accounts are ignored, also "NULL SID" (it belongs to nobody, so it blocks nobody).
-sub icacls_blocking_denies {
-	my ($text, $path, $account) = @_;
-	return () unless defined $text && defined $account && $account ne '';
-
-	my @blocking;
-	foreach my $line (split /\r?\n/, $text) {
-		$line =~ s/^\s+//;
-		$line =~ s/^\Q$path\E\s+//i if defined $path && $path ne '';
-		next unless $line =~ /^(.+?):((?:\([^()]*\))+)\s*$/;
-		my ($who, $groups) = ($1, $2);
-		next unless _is_account($who, $account);
-		my @groups = $groups =~ /\(([^()]*)\)/g;
-		next unless grep { uc($_) eq 'DENY' } @groups;
-		my @rights = map { split /,/ } grep { uc($_) ne 'DENY' } @groups;
-		next unless grep { $BLOCKING_RIGHTS{uc $_} } @rights;
-		push @blocking, "$who:$groups";
+# Reads the output of acl_script: {path => [ {who, type, mask}, ... ]}. Path keys are as printed (Windows paths).
+sub parse_acl_lines {
+	my ($text) = @_;
+	my %acl;
+	foreach my $line (split /\r?\n/, $text // '') {
+		my ($path, $who, $type, $mask) = split /\t/, $line;
+		next unless defined $mask && $mask =~ /^-?\d+$/;
+		push @{ $acl{$path} }, { who => $who, type => $type, mask => ($mask < 0 ? $mask + 2**32 : $mask) };
 	}
-	return @blocking;
+	return \%acl;
 }
 
-# True when the icacls account name ("GAME3\gameserver" or "gameserver") is the agent account.
+# The deny entries of the agent's account that stop it from reading or starting the file, as text like
+# "GAME3\gameserver:(DENY)(0x00120089)". Empty when nothing blocks (a lock never blocks).
+sub blocking_denies {
+	my ($entries, $account) = @_;
+	return () unless $entries && defined $account && $account ne '';
+	return map { sprintf('%s:(DENY)(0x%08X)', $_->{who}, $_->{mask}) }
+		grep { lc($_->{type} // '') eq 'deny' && _is_account($_->{who}, $account) && ($_->{mask} & BLOCKING_MASK) } @$entries;
+}
+
+# True when the account name ("GAME3\gameserver" or "gameserver") is the agent account.
 # A name with a domain only matches when the domain is the same (or, when the agent account has no domain,
 # when it is this computer), so OTHERHOST\gameserver is not mistaken for the local account.
 sub _is_account {
