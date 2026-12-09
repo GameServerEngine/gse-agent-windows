@@ -824,6 +824,19 @@ sub create_screen_id
 	return sprintf("SCREEN_%s_%09d", $screen_type, $home_id);
 }
 
+# Start an install/update screen session. Returns 0 when it did not start, so the Panel does not report success.
+sub run_install_screen
+{
+	my ($screen_cmd, $screen_id) = @_;
+	my $rc = system($screen_cmd);
+	# screen can exit 0 and still be unable to use its socket directory, so ask it to list sessions too.
+	my $list = `screen -ls 2>&1`;
+	return 1 if $rc == 0 && $list !~ /Cannot opendir|must have mode|Permission denied/i;
+	$list =~ s/\s+$//;
+	logger "Could not start screen session $screen_id (exit $rc): $list";
+	return 0;
+}
+
 sub create_screen_cmd
 {
 	my ($screen_id, $exec_cmd) = @_;
@@ -2194,7 +2207,11 @@ sub start_rsync_install
 
 	my $screen_cmd = create_screen_cmd($screen_id, "./$installfile");
 	logger "Running rsync update: /usr/bin/rsync --log-file='" . AGENT_RSYNC_GENERIC_LOG . "' --archive --compress --copy-links --update --verbose rsync://$url '$payload_root'";
-	system($screen_cmd);
+	if (!run_install_screen($screen_cmd, $screen_id))
+	{
+		chdir AGENT_RUN_DIR;
+		return 0;
+	}
 
 	chdir AGENT_RUN_DIR;
 	return 1;
@@ -2297,7 +2314,11 @@ sub master_server_update
 
 	my $screen_cmd = create_screen_cmd($screen_id, "./$installfile");
 	logger "Running master server update from home ID $home_id to home ID $ms_home_id";
-	system($screen_cmd);
+	if (!run_install_screen($screen_cmd, $screen_id))
+	{
+		chdir AGENT_RUN_DIR;
+		return 0;
+	}
 
 	chdir AGENT_RUN_DIR;
 	return 1;
@@ -2434,7 +2455,11 @@ sub steam_cmd_without_decrypt
 
 	my $screen_cmd = create_screen_cmd($screen_id, "./$installfile");
 	logger "Running steam update: $steam_binary +runscript $installtxt +exit";
-	system($screen_cmd);
+	if (!run_install_screen($screen_cmd, $screen_id))
+	{
+		unlink $installtxt; # holds the Steam login
+		return 0;
+	}
 
 	return 1;
 }
@@ -5834,7 +5859,7 @@ sub steam_workshop_without_decrypt
 	my $screen_cmd = create_screen_cmd($screen_id, "./$installfile");
 
 	logger "Installing Steam Workshop content on server Home ID " . $home_id;
-	system($screen_cmd);
+	return 0 unless run_install_screen($screen_cmd, $screen_id);
 
 	return 1;
 }

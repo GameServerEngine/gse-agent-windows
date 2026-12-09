@@ -2,8 +2,9 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
-## Unreleased (2026-12-08)
+## Unreleased (2026-12-09)
 
+- **Updates and installs said they had started when they had not:** the agent ignored a failed `screen` start and answered success, so the panel showed "update started" while nothing ran. SteamCMD, Workshop, rsync and master server updates now report the failure, and the agent log gives screen's reason.
 - **Resource history showed game servers using too little memory:** the agent recorded the working set, the part of a game's memory in RAM at that moment. Windows trims it, so an Arma server holding 600-700MB showed 150-250MB. The agent now records private bytes (Task Manager's "Commit size"), the memory the game has taken. Older history keeps the old, lower numbers.
 - **The agent's account is no longer an administrator:** `gameserver` was in Administrators, so anything running as that account, a customer's mod included, had full control of the machine. It is now an ordinary user. The few administrator jobs (lock and unlock game files, fix a game server folder's permissions before a start, reboot at most once an hour) go through the new GSE-Root service (`root-helper/gse-root.pl`, LocalSystem), which checks every argument. The account may start and stop its own service, Cygwin's system folders became read-only for it, and both installers run `root-helper/install-root-helper.sh`. `GSE/HomeAcl.pm` is removed. New test: `tests/gse_root_test.pl`.
 - **A lock could not be told from a deny that stops a game from starting:** icacls prints both as `(W)`, so the start check could unlock and relock a locked file on every start and then refuse the start. The start check and `diagnose_home` now read the exact rights with PowerShell `Get-Acl`.
