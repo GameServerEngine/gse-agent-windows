@@ -27,4 +27,12 @@ for my $case ([0, 'No Sockets found.', 1, 'started'],
 	print $got == $want ? "ok $name\n" : "FAIL $name\n";
 	$fail++ if $got != $want;
 }
+# The agent's RPC server ignores SIGCHLD, which makes system() return -1 unless the sub restores it.
+{
+	local $SIG{CHLD} = 'IGNORE';
+	fake_screen(0, 'There is a screen on:');
+	my $got = run_install_screen('screen -d -m true', 'TEST');
+	print $got ? "ok started with SIGCHLD ignored\n" : "FAIL started with SIGCHLD ignored\n";
+	$fail++ unless $got;
+}
 exit($fail ? 1 : 0);

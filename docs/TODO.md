@@ -73,3 +73,4 @@ Open work for this repo. Types: todo, issue, goal, need. One row per item; never
 | 65 | todo | Start check for blocking deny entries, failure reason with launcher exit code (GameManager.pm, shared), start_blocked_reason in agent_core.pl. | done | Claude | |
 | 66 | todo | Read-only RPC diagnose_home on both agents (GSE/Diagnose.pm shared, DiagnoseWin.pm, tests/diagnose_test.pl). | done | Claude | |
 | 67 | done | Deployed 1.14.0 to game3 (2026-12-05, backup C:\GSE\Agent\backups\deploy-20261205-1.14.0, service GSE-Agent restarted); diagnose_home on server 52 reports exec_blocked for DZSALModServer.exe and DayZServer_x64.exe (old (DENY)(W,DC)). Server 52 is running; the deny is healed by the pre-start check at its next start (check then) | done | Claude | |
+| 68 | bug | SteamCMD updates reported 'failed to start' (SIGCHLD ignored in the start check); fix written, needs deploy | open | Claude | |

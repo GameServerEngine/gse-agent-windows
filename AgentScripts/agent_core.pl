@@ -828,6 +828,7 @@ sub create_screen_id
 sub run_install_screen
 {
 	my ($screen_cmd, $screen_id) = @_;
+	local $SIG{CHLD} = 'DEFAULT'; # the agent's server ignores SIGCHLD; system() needs it back
 	my $rc = system($screen_cmd);
 	# screen can exit 0 and still be unable to use its socket directory, so ask it to list sessions too.
 	my $list = `screen -ls 2>&1`;
