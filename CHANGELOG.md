@@ -2,6 +2,11 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## Unreleased (2026-12-10)
+
+- **Start options (launch profiles):** the panel can now ask the agent to start a game through a mod's start script (such as BepInEx's run_bepinex.sh), with a mod's environment file, or with another executable. The agent only accepts a regular file inside the game folder (no links, no `..`), and refuses a start whose command line sets the IP or port twice, so customers cannot change them. The choice is remembered for restarts.
+- **Pre-start commands and environment variables now work on Windows:** they were ignored before; they are now written to gse_prestart.cmd, which the start script runs first.
+
 ## Unreleased (2026-12-09)
 
 - **Every Steam update and install said it failed to start:** the new start check read a failure code that the agent's own server setting always produces, then deleted SteamCMD's instruction file before SteamCMD had read it, so nothing was downloaded. The check now gets the real result.

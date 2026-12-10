@@ -31,6 +31,7 @@ use FindBin;
 use lib $FindBin::Bin;
 use GameManager;
 use GameManagerWin;   # start/stop/monitor per docs/server-lifecycle.md
+use LaunchProfile;    # launch profiles: wrap, environment or replace the game start (panel launch_profiles)
 
 # The Windows service (cygrunsrv -p /bin/bash -a agent_service_wrapper.sh) is launched
 # without a login shell, so /etc/profile never runs and PATH is whatever the Windows
@@ -57,7 +58,7 @@ use File::Basename; # Used to get the file name or the directory name from a giv
 use Crypt::XXTEA;	# Encryption between webpages and agent.
 use Cfg::Config;	 # Config file
 use Cfg::Preferences;   # Preferences file
-use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL);  # LOCK_* for file locking, O_* for safe log files
+use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);  # LOCK_* for file locking, O_* for safe files
 use LWP::UserAgent; # Used for fetching URLs
 use MIME::Base64;	# Used to ensure data travelling right through the network.
 use Getopt::Long;	# Used for command line params.
@@ -1175,6 +1176,41 @@ sub server_status_without_decrypt
 	return gm_status_reply($home_id);
 }
 
+# gse_prestart.cmd in the server folder, called by serverStart.bat before the game starts (also for
+# restarts by the agent). It holds the environment lines (export NAME=value or NAME=value become
+# set "NAME=value"), the launch profile (wrap: GSE_LAUNCH_PREFIX, environment: call its file) and the
+# game config's pre-start commands, which are cmd commands on Windows.
+sub gm_write_prestart_cmd
+{
+	my ($home_path, $game_win, $launch_mode, $launch_win, $preStart, $envVars) = @_;
+	my @lines = ("rem Written by the agent at Start: environment, launch profile and pre-start commands.");
+	foreach my $line (split /[\r\n]+/, (defined $envVars ? $envVars : ""))
+	{
+		$line =~ s/^\s+|\s+$//g;
+		next if $line eq "" || $line =~ /^#/;
+		$line =~ s/^export\s+//;
+		if ($line =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
+		{
+			my ($name, $value) = ($1, $2);
+			$value =~ s/^"(.*)"$/$1/;
+			push @lines, "set \"$name=$value\"";
+		}
+	}
+	push @lines, "set GSE_LAUNCH_PREFIX=call \"$game_win\\$launch_win\"" if ($launch_mode eq 'wrap');
+	push @lines, "call \"$game_win\\$launch_win\"" if ($launch_mode eq 'environment');
+	foreach my $line (split /[\r\n]+/, (defined $preStart ? $preStart : ""))
+	{
+		push @lines, $line if ($line =~ /\S/);
+	}
+	# The folder is writable by the game user, so never write through a link planted there.
+	my $file = "$home_path/gse_prestart.cmd";
+	unlink $file if (-l $file || -e $file);
+	sysopen(my $fh, $file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0664) or return 0;
+	print $fh join("\r\n", @lines) . "\r\n";
+	close($fh);
+	return 1;
+}
+
 # Universal startup function
 sub universal_start
 {
@@ -1189,7 +1225,8 @@ sub universal_start_without_decrypt
 	logger "Start request received by agent (universal_start).";
 	my (
 		$home_id, $home_path, $server_exe, $run_dir, $startup_cmd,
-		$server_port, $server_ip, $cpu,	$nice, $preStart, $envVars, $game_key, $console_log
+		$server_port, $server_ip, $cpu,	$nice, $preStart, $envVars, $game_key, $console_log,
+		$lifecycle_json, $launch, $locked
 	   ) = @_;
 	my $management_home = $home_path;
 	my $mgmt_win = clean(`cygpath -wa "$management_home"`); chomp($mgmt_win);
@@ -1202,6 +1239,41 @@ sub universal_start_without_decrypt
 	}
 	my $exe_base = defined($server_exe) ? $server_exe : "";
 	$exe_base =~ s{.*[\\/]}{};
+
+	# The folder the game runs in: gamefiles, or the game config's exe_location inside it.
+	my $run_sub = defined($run_dir) ? $run_dir : "";
+	$run_sub =~ s{\\}{/}g;
+	$run_sub =~ s{^/+|/+$}{}g;
+	if ($run_sub =~ m{(^|/)\.\.(/|$)})
+	{
+		logger "Start refused for HOME ID:$home_id: the executable folder [ $run_dir ] leaves the game folder.";
+		return -17;
+	}
+	my $game_dir = "$management_home/gamefiles" . ($run_sub ne "" ? "/$run_sub" : "");
+	my $game_win = "$mgmt_win\\gamefiles" . ($run_sub ne "" ? "\\" . join("\\", split(m{/}, $run_sub)) : "");
+
+	# Launch profile from the panel, or the one of the last start when this start sends none.
+	($launch, $locked) = LaunchProfile::remember($management_home, $launch, $locked);
+	my ($launch_mode, $launch_file) = LaunchProfile::parse($launch);
+	my $launch_error = LaunchProfile::check_file($game_dir, $launch_mode, $launch_file);
+	if ($launch_error ne "")
+	{
+		logger "Start refused for HOME ID:$home_id: $launch_error.";
+		return -18;
+	}
+	my $launch_win = join("\\", split(m{/}, $launch_file));
+	$exe_base = $launch_win if ($launch_mode eq 'replace');
+	my $locked_twice = LaunchProfile::repeated_locked($startup_cmd, $locked);
+	if ($locked_twice ne "")
+	{
+		logger "Start refused for HOME ID:$home_id: the command sets $locked_twice more than once.";
+		return -19;
+	}
+	if (!gm_write_prestart_cmd($management_home, $game_win, $launch_mode, $launch_win, $preStart, $envVars))
+	{
+		logger "Unable to write gse_prestart.cmd in $management_home: $!";
+		return -16;
+	}
 	$GM_WINDOW{$home_id} = time();
 	# Fix permissions before the game manager launches the game (see take_ownership).
 	take_ownership($management_home);
@@ -1215,7 +1287,7 @@ sub universal_start_without_decrypt
 		close($STARTUP);
 	}
 
-	my $gm_result = gm()->start($home_id, command => "\"$mgmt_win\\gamefiles\\$exe_base\" $startup_cmd", workdir => "$mgmt_win\\gamefiles", port => $server_port);
+	my $gm_result = gm()->start($home_id, command => "\"$game_win\\$exe_base\" $startup_cmd", workdir => $game_win, port => $server_port);
 	logger "Start for HOME ID:$home_id returned " . ($gm_result->{ok} ? "started" : "not started: $gm_result->{reason}") . ".";
 	return $gm_result->{ok} ? 1 : -14;
 }
@@ -4145,7 +4217,8 @@ sub restart_server_without_decrypt
 {
     my ($home_id, $server_ip, $server_port, $control_protocol,
         $control_password, $control_type, $home_path, $server_exe, $run_dir,
-        $cmd, $cpu, $nice, $preStart, $envVars, $game_key, $console_log, $restart_reason) = @_;
+        $cmd, $cpu, $nice, $preStart, $envVars, $game_key, $console_log, $restart_reason,
+        $lifecycle_json, $launch, $locked) = @_;
 	$restart_reason = "panel_restart" unless(defined($restart_reason) && $restart_reason ne "");
 	my $correlation_id = new_correlation_id();
 	my $restart_started_event = $restart_reason eq "scheduled_restart" ? "scheduled_restart_started" : "automatic_restart_started";
@@ -4168,7 +4241,7 @@ sub restart_server_without_decrypt
         # Stop has confirmed the port is free; GameManager frees it again before launch. No wait:
         # a 60 second wait outlived the panel's request, and the start was then never run.
         if (universal_start_without_decrypt($home_id, $home_path, $server_exe, $run_dir,
-                                            $cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log) == 1)
+                                            $cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log, '', $launch, $locked) == 1)
         {
 			queue_agent_event($restart_success_event, "info", {
 				home_id => $home_id,

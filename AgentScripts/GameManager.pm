@@ -493,8 +493,10 @@ sub _script_path {
 	return File::Spec->catfile($self->{dir_for}->($h->{id}), "serverStart$self->{script_ext}");
 }
 
-# serverStart.bat in the game folder: cd to the run folder, then run the game command.
-# No "start": the game stays a child of this cmd.exe, so the launched tree can be stopped as one.
+# serverStart.bat in the game folder: cd to the run folder, load gse_prestart.cmd (environment, the
+# launch profile's wrapper and the game config's pre-start commands, written at Start), then run the
+# game command. No "start": the game stays a child of this cmd.exe, so the launched tree can be
+# stopped as one.
 sub _write_script {
 	my ($self, $h) = @_;
 	my $wd = $h->{workdir} // '';
@@ -502,7 +504,9 @@ sub _write_script {
 	return 0 unless defined $dir && -d $dir;
 	return $self->{write_script}->($self, $h, $dir) if $self->{write_script};
 	open(my $fh, '>', File::Spec->catfile($dir, 'serverStart.bat')) or return 0;
-	print $fh "\@echo off\r\necho %date% %time% start > \"%~dp0last-start.txt\"\r\ncd /d \"$wd\"\r\n$h->{command}\r\necho %date% %time% exit %errorlevel% >> \"%~dp0last-start.txt\"\r\n";
+	print $fh "\@echo off\r\necho %date% %time% start > \"%~dp0last-start.txt\"\r\nset GSE_LAUNCH_PREFIX=\r\ncd /d \"$wd\"\r\n"
+		. "if exist \"%~dp0gse_prestart.cmd\" call \"%~dp0gse_prestart.cmd\"\r\ncd /d \"$wd\"\r\n"
+		. "%GSE_LAUNCH_PREFIX% $h->{command}\r\necho %date% %time% exit %errorlevel% >> \"%~dp0last-start.txt\"\r\n";
 	close $fh;
 	return 1;
 }
