@@ -13,7 +13,7 @@ sub manager {
     return GameManager->new(
         state_dir => $root, dir_for => sub { "$root/$_[0]" }, now => sub { 1000 },
         pid_alive => sub { $alive->{$_[0]} ? 1 : 0 },
-        port_listening => sub { 0 }, port_owner_pids => sub { () }, kill_pid => sub { 1 },
+        port_listening => sub { 0 }, port_owner_pids => sub { () }, kill_pid => sub { delete $alive->{$_[0]}; 1 },   # a kill removes the process; an unverified kill is a stop failure
         launch => sub { push @$launches, $_[0]; $alive->{9000 + @$launches} = 1; return 9000 + @$launches },
         executable_exists => sub { $exists }, log => sub { }, miss_limit => 1,
     );

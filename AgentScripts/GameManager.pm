@@ -46,6 +46,12 @@ sub new {
 		find_pid_in_dir => $args{find_pid_in_dir} // sub { 0 },
 		# Every live copy of this game's executable in its folder (arrayref, or undef if unknown).
 		list_dir_pids   => $args{list_dir_pids},
+		# Every live process, for the folder sweep: ($fresh) -> arrayref of { ProcessId, ParentProcessId,
+		# Name, ExecutablePath, CommandLine, Cwd }, or undef when the list could not be read (unknown, never
+		# "none"). $fresh asks for a new read instead of the shared recent one. Without it nothing is swept.
+		process_list    => $args{process_list},
+		# PIDs the sweep must never kill: the agent and its parent. Their ancestors are protected too.
+		protected_pids  => $args{protected_pids}  // sub { () },
 		# Executable path of a live PID, or undef if unknown. Used to tell a process from
 		# this server's folder apart from a game that belongs to another server.
 		pid_path        => $args{pid_path}        // sub { undef },
@@ -58,6 +64,15 @@ sub new {
 		sleep           => $args{sleep}           // sub { select(undef, undef, undef, $_[0]); },
 		port_free_wait  => $args{port_free_wait}  // 30,
 		kill_pid        => $args{kill_pid}        // sub { 1 },
+		# Every live process whose executable or command line is inside a home folder:
+		# ($dir, $fresh) -> arrayref of { pid, name, path, cmd }, or undef when the process list
+		# could not be read (unknown, never "nothing running"). Not given = no folder sweep.
+		home_procs      => $args{home_procs},
+		# Windows PIDs that must never be killed (the agent and its ancestors).
+		protected_pids  => $args{protected_pids}  // sub { () },
+		# Seconds to wait for a killed PID to disappear, and extra kill attempts after the first.
+		kill_wait       => $args{kill_wait}       // 2,
+		kill_retries    => $args{kill_retries}    // 1,
 		launch          => $args{launch}          // sub { undef },
 		foreground      => $args{foreground}      // sub { 0 },
 		# Optional: called with the state hash before a start; returns a reason text to refuse the start, or undef.
@@ -117,7 +132,7 @@ sub _path {
 # Read the state file. Line 1: "<epoch>,<STATE>" (the panel reads this). Other lines: key=value.
 sub read_state {
 	my ($self, $id) = @_;
-	my %h = (id => $id, state => 'STOPPED', ts => 0, pid => 0, port => 0, crashes => '', attempts => 0, launched_at => 0, start_timeout => 0, launcher => 0, miss => 0, reason => '', command => '', workdir => '', desired => 'RUNNING', process_running => 0, port_listening => 0, session_running => 0, query_port_listening => 0, updated_at => 0);
+	my %h = (id => $id, state => 'STOPPED', ts => 0, pid => 0, port => 0, crashes => '', attempts => 0, launched_at => 0, start_timeout => 0, launcher => 0, miss => 0, reason => '', command => '', workdir => '', desired => 'RUNNING', process_running => 0, port_listening => 0, session_running => 0, query_port_listening => 0, updated_at => 0, stuck_pids => '', stuck_reason => '');
 	my $f = $self->_path($id);
 	return \%h unless -e $f;
 	open(my $fh, '<', $f) or return \%h;
@@ -141,7 +156,7 @@ sub write_state {
 	open(my $fh, '>', $tmp) or die("cannot write $tmp: $!");
 	print $fh "$h->{ts},$h->{state}\n";
 	$h->{updated_at} = $h->{ts} unless defined $h->{updated_at} && $h->{updated_at};
-	for my $k (qw(status pid port crashes attempts launched_at start_timeout reason command workdir desired process_running port_listening session_running query_port_listening updated_at launcher miss)) {
+	for my $k (qw(status pid port crashes attempts launched_at start_timeout reason command workdir desired process_running port_listening session_running query_port_listening updated_at launcher miss stuck_pids stuck_reason)) {
 		$h->{status} = $h->{state} if $k eq 'status';
 		print $fh "$k=" . (defined $h->{$k} ? $h->{$k} : '') . "\n";
 	}
@@ -174,6 +189,11 @@ sub _set {
 	$h->{state} = $state;
 	$h->{ts} = $self->{now}->();
 	$h->{$_} = $extra{$_} for keys %extra;
+	# Stuck processes are only reported on a FAILED home (see _publish_stuck) or by a failed stop.
+	if ($state ne 'FAILED') {
+		$h->{stuck_pids}   = '' unless exists $extra{stuck_pids};
+		$h->{stuck_reason} = '' unless exists $extra{stuck_reason};
+	}
 	$self->write_state($h);
 	# Log only real changes, as "Server ID 49 RUNNING" (bots: "Bot for server ID 49 RUNNING").
 	if ($old ne $state) {
@@ -313,19 +333,62 @@ sub _pid_is_ours {
 
 # ---- Killing ----
 
+# Waits up to kill_wait seconds for a PID to disappear. Returns 1 when it is gone.
+sub _wait_gone {
+	my ($self, $pid) = @_;
+	my $polls = int($self->{kill_wait} * 2);
+	for my $i (0 .. $polls) {
+		return 1 unless $self->{pid_alive}->($pid);
+		$self->{sleep}->(0.5) if $i < $polls;
+	}
+	return 0;
+}
+
+# Kills one PID (and its tree) and checks that it is really gone, trying again when it is not.
+# Returns 1 only when the process is gone. The caller logs "killed" or "FAILED to kill".
+sub _kill_verified {
+	my ($self, $pid) = @_;
+	for my $try (1 .. 1 + $self->{kill_retries}) {
+		$self->{kill_pid}->($pid);
+		return 1 if $self->_wait_gone($pid);
+	}
+	return 0;
+}
+
+# Every live process from this server's folder (executable or command line inside it), minus the
+# agent and its ancestors and anything another server owns. Returns an arrayref, or undef when
+# the process list could not be read (unknown). No sweep wired (unit tests) means none.
+sub _home_procs {
+	my ($self, $h, $fresh) = @_;
+	return [] unless $self->{home_procs};
+	my $dir = $self->_server_dir($h);
+	return [] unless defined $dir && length $dir;
+	my $rows = $self->{home_procs}->($dir, $fresh);
+	return undef unless ref($rows) eq 'ARRAY';
+	my %protect = map { $_ => 1 } $self->{protected_pids}->();
+	return [ grep { !$protect{$_->{pid}} } @$rows ];
+}
+
 # Kill everything that belongs to this server: the launcher tree, the saved game PID tree,
-# whatever holds the game port, and any copy of the game executable from this server's
-# folder. kill_pid is taskkill /T, so each kill takes the whole process tree.
-# A process from another server's folder is never killed. Every PID killed is logged.
+# whatever holds the game port, and then EVERY live process from the server's folder (any
+# executable or command line inside it: the game, cmd.exe running serverStart.bat, bots), however
+# the status file looks. The sweep repeats until the folder is clear. A process from another
+# server's folder is never killed. "killed" is logged only once the process is really gone.
+# Returns { failed => [pids that would not die], remaining => [pids still alive in the folder],
+# unknown => 1 when the process list could not be read }.
 sub _kill_all {
 	my ($self, $h) = @_;
-	my %done;
+	my (%done, @failed);
 	my $kill = sub {
 		my ($pid, $what) = @_;
 		return if $done{$pid}++;
-		$self->{kill_pid}->($pid);
-		push @{ $self->{killed} }, "$what $pid";
-		$self->{log}->("$h->{id}: killed $what pid $pid");
+		if ($self->_kill_verified($pid)) {
+			push @{ $self->{killed} }, "$what $pid";
+			$self->{log}->("$h->{id}: killed $what pid $pid");
+		} else {
+			push @failed, $pid;
+			$self->{log}->("$h->{id}: FAILED to kill $what pid $pid (still alive)");
+		}
 	};
 	# The launcher (cmd.exe running the batch file): killing its tree also ends the game it started.
 	if ($h->{launcher} && $self->{pid_alive}->($h->{launcher}) && $self->{pid_executable_matches}->($h->{launcher}, $self->{launcher_image})) {
@@ -340,7 +403,31 @@ sub _kill_all {
 	}
 	my $copies = $self->{list_dir_pids} ? $self->{list_dir_pids}->($self->_executable_path($h), $h->{workdir}) : undef;
 	$kill->($_, 'game executable from server folder') for ($copies ? @$copies : ());
-	return 1;
+	# The folder sweep: three kill passes (a killed launcher can leave a child behind), then a look.
+	my ($remaining, $unknown) = ([], 0);
+	for my $round (1 .. 4) {
+		my $procs = $self->_home_procs($h, 1);
+		if (!defined $procs) { $unknown = 1; last; }
+		$remaining = $procs;
+		last unless @$procs;
+		my @todo = grep { !$done{$_->{pid}} } @$procs;
+		last if !@todo || $round == 4;
+		$kill->($_->{pid}, 'process from server folder (' . ($_->{name} // 'unknown') . ')') for @todo;
+	}
+	my %rem = map { $_->{pid} => 1 } @$remaining;
+	return { failed => [ grep { !$rem{$_} } @failed ], remaining => [ map { $_->{pid} } @$remaining ],
+		remaining_rows => $remaining, unknown => $unknown };
+}
+
+# Plain-text reason for a kill result that left something behind, or '' when all is clear.
+sub _kill_problems {
+	my ($self, $k) = @_;
+	my @parts;
+	my %seen;
+	my @pids = grep { !$seen{$_}++ } (@{ $k->{remaining} }, @{ $k->{failed} });
+	for my $pid (@pids) { push @parts, "FAILED to kill pid $pid"; }
+	push @parts, 'process list unreadable, cannot confirm the server folder is clear' if $k->{unknown};
+	return join('; ', @parts);
 }
 
 # Poll until nothing listens on the port, up to port_free_wait seconds. Returns 1 if free.
@@ -359,7 +446,10 @@ sub _wait_port_free {
 sub _free_port {
 	my ($self, $h) = @_;
 	return undef unless $h->{port};
-	$self->_kill_all($h);
+	my $k = $self->_kill_all($h);
+	my $problems = $self->_kill_problems($k);
+	# Old processes of this folder that would not die: do not launch on top of them.
+	return "old server processes still alive: $problems" if @{ $k->{remaining} } || @{ $k->{failed} };
 	return undef if $self->_wait_port_free($h);
 	my ($holder) = $self->_port_holders($h);
 	return 'port in use by ' . $self->_pid_exe_name($holder) . " $holder, could not free";
@@ -618,24 +708,35 @@ sub stop {
 }
 
 # The Stop work. Always called with the server's lock held (see stop).
+# Stop does not depend on the recorded state: FAILED, CRASHED, UNKNOWN, pid=0, launcher=0 or a
+# missing or broken status file all end the same way, because every process whose executable or
+# command line is inside the server's folder is killed. desired STOPPED is written first so the
+# check never starts the game again. ok is true only when nothing from the folder is left, the
+# process list could be read, and the port is free.
 sub _stop {
 	my ($self, $id) = @_;
-	my $h = $self->read_state($id);
+	my $h = eval { $self->read_state($id) } // { id => $id, state => 'UNKNOWN', ts => 0, pid => 0, launcher => 0, port => 0 };
 	$self->_set_desired($h, 'STOPPED');
-	$self->_kill_all($h);
+	eval { $self->write_state($h); 1 } or $self->{log}->("$id: could not write desired STOPPED before the stop: $@");
+	my $k = $self->_kill_all($h);
 	my $port_open = $self->_wait_port_free($h) ? 0 : 1;
+	my $problems = $self->_kill_problems($k);
+	my $clear = ($problems eq '') ? 1 : 0;
 	# Keep the PID only if that process is still alive, so the status file never holds a stale PID.
 	my $alive = ($h->{pid} && $self->{pid_alive}->($h->{pid})) ? $h->{pid} : 0;
+	my @left = @{ $k->{remaining} };
 	# The live process and port fields are set from what is true now, not left from the last
 	# healthy check, so the panel can verify the stop.
-	if ($port_open) {
-		$self->_set($h, 'STOPPING', pid => $alive, process_running => ($alive ? 1 : 0), port_listening => 1,
-			reason => "stop requested, port $h->{port} still in use");
-	} else {
-		$self->_set($h, 'STOPPED', pid => $alive, launcher => 0, process_running => ($alive ? 1 : 0), port_listening => 0,
-			reason => 'stop requested');
+	if ($port_open || !$clear) {
+		my $reason = join('; ', grep { length } ($problems, $port_open ? "stop requested, port $h->{port} still in use" : ''));
+		$reason = "stop requested: $reason" unless $reason =~ /^stop requested/;
+		$self->_set($h, 'STOPPING', pid => $alive, process_running => (($alive || @left) ? 1 : 0), port_listening => ($port_open ? 1 : 0),
+			stuck_pids => join(',', @left), stuck_reason => (@left ? $problems : ''), reason => $reason);
+		return { ok => 0, port_open => $port_open, remaining => [@left], failed => $k->{failed}, unknown => $k->{unknown}, reason => $reason };
 	}
-	return { ok => !$port_open, port_open => $port_open };
+	$self->_set($h, 'STOPPED', pid => 0, launcher => 0, process_running => 0, port_listening => 0,
+		stuck_pids => '', stuck_reason => '', reason => 'stop requested');
+	return { ok => 1, port_open => 0, remaining => [], failed => [], unknown => 0 };
 }
 
 # Panel Force Stop: the same hard stop as Stop, and the bot is stopped at once instead of on the next check.
@@ -655,7 +756,7 @@ sub _stop_bot {
 	my ($self, $id) = @_;
 	my $bot = $self->read_state("$id-bot");
 	my $pid = $self->_find_live_pid($bot);
-	$self->{kill_pid}->($pid) if $pid;
+	$self->_kill_verified($pid) if $pid;
 	$self->_set($bot, 'STOPPED', pid => 0, reason => 'force stop') if $pid || $bot->{state} ne 'STOPPED';
 	return 1;
 }
@@ -932,7 +1033,9 @@ sub _tick {
 		return $self->read_state($id)->{state};
 	}
 	if ($desired eq 'STOPPED') {
-		if ($pid_ok || $port_ok) { $self->stop($id); return 'STOPPING'; }
+		# Orphans from the home folder count too: pid=0 and no port is not "nothing running".
+		my $orphans = $self->_home_procs($h);
+		if ($pid_ok || $port_ok || !defined $orphans || @$orphans) { $self->stop($id); return $self->read_state($id)->{state} eq 'STOPPED' ? 'STOPPED' : 'STOPPING'; }
 		$self->_set($h, 'STOPPED', pid => 0, reason => 'desired state STOPPED');
 		return 'STOPPED';
 	}
@@ -943,8 +1046,8 @@ sub _tick {
 		$self->_set($h, 'RUNNING', pid => $live_pid, crashes => '', attempts => 0, miss => 0, process_running => 1, port_listening => 1, reason => 'adopted the running game');
 		return 'RUNNING';
 	}
-	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^(restart limit reached|Failed to Start: max restarts reached|port not configured)$/) { return 'FAILED'; }
-	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^(executable missing:|FAILED: launcher exit code|start blocked:)/) { return 'FAILED'; }
+	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^(restart limit reached|Failed to Start: max restarts reached|port not configured)$/) { $self->_note_stuck($h, $port_ok); return 'FAILED'; }
+	if (($h->{state} // '') eq 'FAILED' && ($h->{reason} // '') =~ /^(executable missing:|FAILED: launcher exit code|start blocked:)/) { $self->_note_stuck($h, $port_ok); return 'FAILED'; }
 	if (!$pid_ok && ($h->{state} // '') =~ /^(STOPPED|UNKNOWN|OFFLINE)$/) {
 		return $self->start($id, command => $h->{command}, workdir => $h->{workdir}, port => $h->{port})->{ok} ? 'STARTING' : $self->read_state($id)->{state};
 	}
@@ -993,9 +1096,28 @@ sub _tick {
 		return $self->read_state($id)->{state};
 	}
 	$self->_publish_observation($self->read_state($id), $pid_ok, $port_ok);
+	$self->_note_stuck($self->read_state($id), $port_ok);
 	return $self->read_state($id)->{state};
 }
 
+# Status truthfulness: a home that is not running (FAILED, CRASHED, HUNG...) but still has live
+# processes in its folder while the game is not listening is stuck, not offline. The state is
+# kept; process_running=1, stuck_pids and stuck_reason say so, and Stop clears them by killing the
+# processes. Written only when something changes. An unreadable process list changes nothing.
+sub _note_stuck {
+	my ($self, $h, $port_ok) = @_;
+	return if $port_ok || ($h->{state} // '') =~ /^(RUNNING|STARTING)$/;
+	my $procs = $self->_home_procs($h);
+	return unless defined $procs;
+	my $pids = join(',', sort { $a <=> $b } map { $_->{pid} } @$procs);
+	return if $pids eq ($h->{stuck_pids} // '') && ($pids eq '' || $h->{process_running});
+	$h->{stuck_pids} = $pids;
+	$h->{stuck_reason} = $pids eq '' ? '' : "processes from the server folder are alive but the game is not listening (pids $pids); press Stop";
+	$h->{process_running} = 1 if $pids ne '';
+	$h->{updated_at} = $self->{now}->();
+	$self->write_state($h);
+	return 1;
+}
 
 # Crash backoff: 30s after the first crash, doubling, capped at 10 minutes.
 sub _backoff {

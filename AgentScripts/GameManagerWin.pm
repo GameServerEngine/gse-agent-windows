@@ -318,16 +318,119 @@ sub agent_windows_pids {
 	return @pids;
 }
 
-# Kills a process and its whole tree. Never PID 0 or 4 (Windows itself), and never the agent or its
-# parent (the protected-process rules in docs/GAME_SERVER_LIFECYCLE_CONTRACT.md).
+# True only when tasklist ran and the PID is not listed. A tasklist that could not run is not
+# "gone": the caller must not claim a kill it could not confirm.
+sub pid_gone {
+	my ($pid) = @_;
+	return 0 unless defined $pid && $pid =~ /^\d+$/;
+	my $out = `tasklist /FI "PID eq $pid" /NH 2>/dev/null`;
+	return 0 if $? != 0;
+	return parse_tasklist_has_pid($out, $pid) ? 0 : 1;
+}
+
+# Polls until every PID is gone, up to $secs seconds. Returns 1 when all are gone.
+sub wait_all_gone {
+	my ($secs, @pids) = @_;
+	my $polls = int($secs * 4);
+	for my $i (0 .. $polls) {
+		@pids = grep { !pid_gone($_) } @pids;
+		return 1 unless @pids;
+		select(undef, undef, undef, 0.25) if $i < $polls;
+	}
+	return 0;
+}
+
+use constant KILL_STEP_WAIT => 3;   # seconds to wait for the PIDs to disappear after each step
+
+# Kills a process and its whole tree, and checks that it is gone. Never PID 0 or 4 (Windows itself),
+# and never the agent or its parent (the protected-process rules in docs/GAME_SERVER_LIFECYCLE_CONTRACT.md).
+# Escalates until the process (and every child it had) is gone: taskkill /F /T on the PID, then
+# taskkill /F on each PID alone, then PowerShell Stop-Process -Force. Returns 1 only when the
+# process is really gone, 0 when it is still alive or could not be checked.
 sub kill_pid {
 	my ($pid) = @_;
 	return 0 unless $pid && $pid =~ /^\d+$/ && $pid > 4;
 	return 0 if grep { $_ == $pid } agent_windows_pids();
-	system("taskkill /F /T /PID $pid >nul 2>&1");
-	my $ok = $? == 0 ? 1 : 0;
 	forget_process_table();
-	return $ok;
+	my @all = ($pid, reverse child_pids($pid));   # children first when they are killed one by one
+	@all = grep { $_ > 4 } @all;
+	system("taskkill /F /T /PID $pid >nul 2>&1");
+	forget_process_table();
+	return 1 if wait_all_gone(KILL_STEP_WAIT, @all);
+	warn "GameManagerWin::kill_pid: taskkill /F /T did not remove pid $pid, killing each process\n";
+	@all = grep { !pid_gone($_) } @all;
+	system("taskkill /F /PID $_ >nul 2>&1") for @all;
+	forget_process_table();
+	return 1 if wait_all_gone(KILL_STEP_WAIT, @all);
+	warn "GameManagerWin::kill_pid: pid $pid still alive, trying Stop-Process -Force\n";
+	@all = grep { !pid_gone($_) } @all;
+	run_ps('Stop-Process -Id ' . join(',', @all) . ' -Force -ErrorAction SilentlyContinue') if @all;
+	forget_process_table();
+	return wait_all_gone(KILL_STEP_WAIT, @all) ? 1 : 0;
+}
+
+# Pure (tested without Windows): the Windows PIDs that must never be killed, from a process table
+# and the agent's own PIDs: the agent, its parent and every ancestor up the ParentProcessId chain.
+sub protected_from_table {
+	my ($table, @agent_pids) = @_;
+	my %parent = map { $_->{ProcessId} => $_->{ParentProcessId} } grep { ref($_) eq 'HASH' } @{ $table || [] };
+	my %seen;
+	my @queue = grep { defined && /^\d+$/ } @agent_pids;
+	while (defined(my $pid = shift @queue)) {
+		next if $seen{$pid}++;
+		my $up = $parent{$pid};
+		push @queue, $up if defined $up && $up =~ /^\d+$/ && $up > 0;
+	}
+	return sort { $a <=> $b } keys %seen;
+}
+
+# The agent, its parent and all ancestors (see protected_from_table). Read live.
+sub protected_pids {
+	my $table = process_table();
+	return protected_from_table($table, agent_windows_pids());
+}
+
+# Pure (tested without Windows): the processes of one home folder, from a process table
+# (arrayref of { ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine }). A process belongs
+# to the home when its ExecutablePath is inside the folder OR its CommandLine names a path inside it,
+# whatever the executable is (the game, cmd.exe running serverStart.bat or _alsoRun.cmd, a bot).
+# The match is on a path-segment boundary: ...\gameserver\5\ never matches ...\gameserver\52\.
+# PIDs in @protected (and PIDs 0 to 4) are never returned. Returns an arrayref of
+# { pid, ppid, name, path, cmd } sorted by PID.
+sub match_home_procs {
+	my ($table, $dir, @protected) = @_;
+	return [] unless ref($table) eq 'ARRAY' && defined $dir && length $dir;
+	my $norm = lc to_windows_path($dir);
+	$norm =~ s{/}{\\}g;
+	$norm =~ s{\\+$}{};
+	return [] unless length $norm;
+	my %protect = map { $_ => 1 } @protected;
+	my $quoted = quotemeta($norm);
+	my @found;
+	for my $row (@$table) {
+		next unless ref($row) eq 'HASH';
+		my $pid = $row->{ProcessId};
+		next unless defined $pid && $pid =~ /^\d+$/ && $pid > 4 && !$protect{$pid};
+		(my $path = lc($row->{ExecutablePath} // '')) =~ s{/}{\\}g;
+		(my $cmd  = lc($row->{CommandLine} // '')) =~ s{/}{\\}g;
+		my $in_path = length($path) > length($norm) && substr($path, 0, length($norm) + 1) eq "$norm\\";
+		# In a command line the folder can follow a quote, a space or an = sign; it must be followed
+		# by a separator, a quote, a space or the end, so "5" does not match "52" or "5.old".
+		my $in_cmd = $cmd =~ /(?<![\w.\\:-])$quoted(?=[\\"'\s]|\z)/ ? 1 : 0;
+		next unless $in_path || $in_cmd;
+		push @found, { pid => $pid + 0, ppid => $row->{ParentProcessId}, name => $row->{Name} // '',
+			path => $row->{ExecutablePath} // '', cmd => $row->{CommandLine} // '' };
+	}
+	return [ sort { $a->{pid} <=> $b->{pid} } @found ];
+}
+
+# Live: every process of a home folder, from a fresh (or, without $fresh, shared) process list.
+# Returns undef when the list could not be read (unknown, never "none").
+sub home_procs {
+	my ($dir, $fresh) = @_;
+	forget_process_table() if $fresh;
+	my $table = process_table() or return undef;
+	return match_home_procs($table, $dir, protected_from_table($table, agent_windows_pids()));
 }
 
 # Games are started with Win32_Process Create, so they are not children of the agent service and

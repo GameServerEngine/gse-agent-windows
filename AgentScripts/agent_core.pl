@@ -1110,6 +1110,8 @@ sub gm {
 		pid_path        => \&GameManagerWin::pid_exe_path,
 		child_pids      => \&GameManagerWin::child_pids,
 		kill_pid        => \&GameManagerWin::kill_pid,
+		home_procs      => \&GameManagerWin::home_procs,   # every process whose exe or command line is in the home folder
+		protected_pids  => \&GameManagerWin::protected_pids,
 		launch          => sub { my ($cmd, $wd, $opt) = @_; return GameManagerWin::launch($cmd, $wd, $opt); },
 		pre_start_check => \&start_blocked_reason,
 		log             => sub { logger($_[0]); },
@@ -1136,6 +1138,7 @@ sub gm_status_reply {
 		query_port_listening => 0, rcon_port_listening => 0,
 		desired_state => $st->{desired}, desired => $st->{desired}, updated_at => ($st->{updated_at} || $st->{ts}),
 		reason => $st->{reason}, pid => $st->{pid}, last_error => $st->{reason},
+		stuck_pids => ($st->{stuck_pids} // ''), stuck_reason => ($st->{stuck_reason} // ''),
 		ip => '', port => '', query_port => '', rcon_port => '', query_info => '',
 	};
 }
@@ -1700,7 +1703,7 @@ sub force_stop_server_without_decrypt
 		session_running => ($state->{session_running} ? 1 : 0),
 		process_running => ($state->{process_running} ? 1 : 0),
 		port_listening => ($state->{port_listening} ? 1 : 0),
-		remaining_pids => ($state->{pid} || ''),
+		remaining_pids => join(',', grep { defined && length } (@{ $stop->{remaining} || [] }, ($state->{pid} || ''))),
 		log_hint => AGENT_LOG_FILE
 	);
 }

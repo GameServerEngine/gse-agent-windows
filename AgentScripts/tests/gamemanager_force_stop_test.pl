@@ -76,4 +76,25 @@ is($other->read_state('49')->{state}, 'STOPPING', 'the game is left STOPPING');
 ok(!(grep { $_ == 9001 } @killed), 'the game of another server is never killed');
 is_deeply(\@events, ['server_stop_failed'], 'the failed stop is reported');
 
+# Force stop sweeps the whole folder, not only recorded PIDs, and a kill that does not take effect fails.
+@killed = (); @events = (); %up = (9101 => 1, 9102 => 1); %listener = ();
+my %folder = (9101 => 'cmd.exe', 9102 => 'DayZServer_x64.exe');
+my $sweeper = GameManager->new(
+	state_dir => $root, dir_for => sub { "$root/$_[0]" }, now => sub { 1000 },
+	pid_alive => sub { $up{$_[0]} ? 1 : 0 }, port_listening => sub { 0 }, port_owner_pids => sub { () },
+	home_procs => sub { [ map { { pid => $_, name => $folder{$_} } } sort grep { $up{$_} } keys %folder ] },
+	kill_pid => sub { push @killed, $_[0]; delete $up{$_[0]} unless $_[0] == 9102 && $folder{stubborn}; 1 },
+	sleep => sub { }, port_free_wait => 0, log => sub { }, report_event => sub { push @events, $_[0] },
+);
+$game = $sweeper->read_state('49');
+$game->{state} = 'FAILED'; $game->{pid} = 0; $game->{launcher} = 0; $game->{desired} = 'RUNNING';
+$sweeper->write_state($game);
+$result = $sweeper->force_stop('49');
+ok($result->{ok}, 'force stop with pid=0 and launcher=0 still kills the folder processes');
+ok((grep { $_ == 9101 } @killed) && (grep { $_ == 9102 } @killed), 'both orphans were killed');
+%up = (9102 => 1); $folder{stubborn} = 1; @killed = ();
+$result = $sweeper->force_stop('49');
+ok(!$result->{ok}, 'a kill that does not take effect is a failed stop');
+like($result->{reason}, qr/FAILED to kill pid 9102/, 'and the reason names the pid');
+
 done_testing();
