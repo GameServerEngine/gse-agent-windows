@@ -5351,10 +5351,26 @@ sub scheduler_log_events
 	logger "Failed to close " . SCHED_LOG_FILE . "." unless close(LOGFILE);
 }
 
+# True when the tasks file already holds this exact line.
+sub scheduler_task_exists
+{
+	my ($new_task) = @_;
+	return 0 unless open(my $in, '<', SCHED_TASKS);
+	my @lines = <$in>;
+	close($in);
+	chomp(@lines);
+	return (grep { $_ eq $new_task } @lines) ? 1 : 0;
+}
+
 sub scheduler_add_task
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
 	my $new_task = decrypt_param(@_);
+	if (scheduler_task_exists($new_task))
+	{
+		logger "Task already exists, not added again: $new_task";
+		return 1;
+	}
 	if (open(TASKS, '>>', SCHED_TASKS))
 	{
 		print TASKS "$new_task\n";
@@ -5387,12 +5403,11 @@ sub scheduler_del_task
 	{
 		return -1;
 	}
-	my @entries = $cron->list_entries();
+	my @entries = scheduler_user_entries();
 	if(open(TASKS, '>', SCHED_TASKS))
 	{
 		foreach my $task ( @entries ) {
 			next if ( grep { $_ eq $task->{args}[0]} @cronJobIDs );
-			next unless $task->{args}[0] =~ /task_[0-9]*/;
 			if(defined $task->{args}[1])
 			{
 				print TASKS join(" ", $task->{time}, $task->{args}[1]) . "\n";
@@ -5429,11 +5444,10 @@ sub scheduler_edit_task
 	{
 		return -1;
 	}
-	my @entries = $cron->list_entries();
+	my @entries = scheduler_user_entries();
 	if(open(TASKS, '>', SCHED_TASKS))
 	{
 		foreach my $task ( @entries ) {
-			next unless $task->{args}[0] =~ /task_[0-9]*/;
 			if($name eq $task->{args}[0])
 			{
 				print TASKS "$new_task\n";
@@ -5469,11 +5483,36 @@ sub scheduler_edit_task
 	return -1;
 }
 
+# A user task is one the tasks file made: its first argument is task_N.
+# Everything else in the timetable is a built-in job (gm_monitor_all) and is not a task.
+sub scheduler_is_user_task
+{
+	my ($entry) = @_;
+	my $id = $entry->{args}[0];
+	return (defined $id && $id =~ /^task_\d+$/) ? 1 : 0;
+}
+
+sub scheduler_user_entries
+{
+	return grep { scheduler_is_user_task($_) } $cron->list_entries();
+}
+
+# Drop the user tasks before the tasks file is read again. Built-in jobs stay.
+# Delete from the last entry to the first so the indexes still to visit do not move.
+sub scheduler_remove_user_tasks
+{
+	my @entries = $cron->list_entries();
+	for (my $i = $#entries; $i >= 0; $i--)
+	{
+		$cron->delete_entry($i) if scheduler_is_user_task($entries[$i]);
+	}
+}
+
 sub scheduler_read_tasks
 {
 	if( open(TASKS, '<', SCHED_TASKS) )
 	{
-		$cron->clean_timetable();
+		scheduler_remove_user_tasks();
 	}
 	else
 	{
@@ -5534,7 +5573,7 @@ sub scheduler_list_tasks
 	{
 		return -1;
 	}
-	my @entries = $cron->list_entries();
+	my @entries = scheduler_user_entries();
 	my %entries_array;
 	foreach my $task ( @entries ) {
 		if( defined $task->{args}[1] )

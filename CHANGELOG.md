@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## 1.14.1 (2026-12-29)
+
+- **The game monitor stopped for every server as soon as a scheduled task existed:** every second the scheduler re-read `scheduler.tasks` and cleared its whole job list, which also removed the built-in game monitor job. It now removes only the tasks that came from the file and keeps the monitor. The task list, delete and edit calls no longer include the built-in job, and adding a task line that is already in the file no longer adds it a second time. New test: `AgentScripts/tests/scheduler_builtin_test.pl`.
+
 ## Unreleased (2026-12-10)
 
 - **Start options (launch profiles):** the panel can now ask the agent to start a game through a mod's start script (such as BepInEx's run_bepinex.sh), with a mod's environment file, or with another executable. The agent only accepts a regular file inside the game folder (no links, no `..`), and refuses a start whose command line sets the IP or port twice, so customers cannot change them. The choice is remembered for restarts.
